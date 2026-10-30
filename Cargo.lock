@@ -1363,7 +1363,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.2"
-source = "git+https://github.com/rustls/rustls?branch=main#44323f51bfdd090e7cbd0fe3f6012ba194a74abc"
+source = "git+https://github.com/rustls/rustls?branch=main#e9bb7b3da793147075d54ff769c08dcdd496f5ff"
 dependencies = [
  "rustls-pki-types",
  "rustls-webpki 0.104.0-alpha.8",
@@ -1384,7 +1384,7 @@ dependencies = [
 [[package]]
 name = "rustls-ring"
 version = "0.24.0-dev.2"
-source = "git+https://github.com/rustls/rustls?branch=main#44323f51bfdd090e7cbd0fe3f6012ba194a74abc"
+source = "git+https://github.com/rustls/rustls?branch=main#e9bb7b3da793147075d54ff769c08dcdd496f5ff"
 dependencies = [
  "ring",
  "rustls 0.24.0-dev.2",
