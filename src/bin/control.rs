@@ -270,7 +270,7 @@ mod tests {
         let listener = a.tcp_listen(port).await.unwrap();
         let task = tokio::spawn(control_accept_loop(Arc::clone(&a), listener));
 
-        let stream = timeout(Duration::from_secs(5), b.tcp_connect(a.address(), port))
+        let stream = timeout(Duration::from_secs(5), b.tcp_connect_ip(a.address(), port))
             .await
             .unwrap()
             .unwrap();

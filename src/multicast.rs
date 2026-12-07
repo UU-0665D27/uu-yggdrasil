@@ -672,16 +672,16 @@ impl TlsConfigs {
     fn new(secret: &SigningKey) -> io::Result<Self> {
         let (certificate, private_key) = self_signed(secret)?;
         let certificates = vec![certificate];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls_pure::provider());
         let client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(io::Error::other)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
             .with_client_auth_cert(certificates.clone(), private_key.clone_key())
             .map_err(io::Error::other)?;
         let server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(io::Error::other)?
             .with_client_cert_verifier(Arc::new(AcceptAnyClient))
             .with_single_cert(certificates, private_key)

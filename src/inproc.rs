@@ -223,11 +223,14 @@ impl AsyncWrite for YggTcpStream {
 
 /// UDP-сокет внутри yggdrasil.
 ///
-/// Создаётся через [`crate::Yggdrasil::udp_bind`]. Порт существует только
-/// внутри процесса: в системе он не открывается.
+/// Создаётся через [`crate::Yggdrasil::udp_bind`] (слушающий порт) или
+/// [`crate::Yggdrasil::udp_connect_ip`]/[`crate::Yggdrasil::udp_connect_key`]
+/// (connected-сокет с адресом по умолчанию). Порт существует только внутри
+/// процесса: в системе он не открывается.
 pub struct YggUdpSocket {
     id: u64,
     local: SocketAddr,
+    peer: Option<SocketAddr>,
     rx: mpsc::Receiver<(Vec<u8>, SocketAddr, Option<PublicKey>)>,
     cmd: mpsc::UnboundedSender<Command>,
     inner: Arc<Inner>,
@@ -238,6 +241,43 @@ impl YggUdpSocket {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local
+    }
+
+    /// Адрес удалённой стороны для connected-сокета.
+    ///
+    /// [`crate::Yggdrasil::udp_bind`] возвращает сокет без адреса по умолчанию
+    /// (`None`), `udp_connect_*` — с адресом.
+    #[must_use]
+    pub const fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// Отправить датаграмму на адрес по умолчанию.
+    ///
+    /// # Errors
+    /// Сокет не создан через `udp_connect_*`, IPv4-адрес, слишком большая
+    /// датаграмма, lookup или остановленный стек.
+    pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        let peer = self.peer.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "UDP socket is not connected")
+        })?;
+        self.send_to(buf, peer).await
+    }
+
+    /// Получить датаграмму от адреса по умолчанию.
+    ///
+    /// Датаграммы от других отправителей отбрасываются. Для сокета без адреса
+    /// по умолчанию ведёт себя как [`Self::recv_from`].
+    ///
+    /// # Errors
+    /// Пользовательский стек остановлен.
+    pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let (n, addr, _key) = self.recv_from_key(buf).await?;
+            if self.peer.is_none_or(|peer| peer == addr) {
+                return Ok(n);
+            }
+        }
     }
 
     /// Получить датаграмму и адрес отправителя.
@@ -435,6 +475,32 @@ impl Engine {
         Ok(YggUdpSocket {
             id,
             local: SocketAddr::new(IpAddr::V6(self.address), port),
+            peer: None,
+            rx,
+            cmd: self.tx.clone(),
+            inner,
+        })
+    }
+
+    pub(crate) async fn udp_connect(
+        &self,
+        dest: Ipv6Addr,
+        port: u16,
+        inner: Arc<Inner>,
+    ) -> io::Result<YggUdpSocket> {
+        let (tx, rx) = mpsc::channel(READ_QUEUE);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(Command::AddUdpConnect {
+            dest,
+            port,
+            rx: tx,
+            reply: reply_tx,
+        })?;
+        let (id, local_port) = reply_rx.await.map_err(|_| engine_closed())??;
+        Ok(YggUdpSocket {
+            id,
+            local: SocketAddr::new(IpAddr::V6(self.address), local_port),
+            peer: Some(SocketAddr::new(IpAddr::V6(dest), port)),
             rx,
             cmd: self.tx.clone(),
             inner,
@@ -472,6 +538,12 @@ enum Command {
         port: u16,
         rx: mpsc::Sender<(Vec<u8>, SocketAddr, Option<PublicKey>)>,
         reply: oneshot::Sender<io::Result<u64>>,
+    },
+    AddUdpConnect {
+        dest: Ipv6Addr,
+        port: u16,
+        rx: mpsc::Sender<(Vec<u8>, SocketAddr, Option<PublicKey>)>,
+        reply: oneshot::Sender<io::Result<(u64, u16)>>,
     },
     RemoveUdp {
         id: u64,
@@ -950,6 +1022,28 @@ impl State {
                 };
                 let _ = reply.send(result);
             }
+            Command::AddUdpConnect {
+                dest,
+                port,
+                rx,
+                reply,
+            } => {
+                let local_port = self.ephemeral_port();
+                debug!(local_port, dest = %dest, port, "inproc: UDP connect");
+                let result = add_udp_socket(&mut self.sockets, local_port).map(|handle| {
+                    let id = self.id();
+                    self.udp.insert(
+                        id,
+                        UdpState {
+                            handle,
+                            rx,
+                            write: VecDeque::new(),
+                        },
+                    );
+                    (id, local_port)
+                });
+                let _ = reply.send(result);
+            }
             Command::RemoveUdp { id } => {
                 if let Some(state) = self.udp.remove(&id) {
                     self.sockets.remove(state.handle);
@@ -1093,7 +1187,14 @@ impl State {
                 || self
                     .listeners
                     .values()
-                    .any(|listener| listener.port == port);
+                    .any(|listener| listener.port == port)
+                || self.udp.values().any(|state| {
+                    self.sockets
+                        .get::<udp::Socket>(state.handle)
+                        .endpoint()
+                        .port
+                        == port
+                });
             if !used {
                 return port;
             }

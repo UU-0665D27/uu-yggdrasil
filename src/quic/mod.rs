@@ -270,11 +270,15 @@ impl QuicConnection {
     /// # Errors
     /// Соединение закрыто или исчерпан лимит потоков.
     pub async fn open_bi(&self) -> io::Result<QuicStream> {
-        let (send, recv) = self
-            .inner
-            .open_bi()
-            .await
-            .map_err(|error| io::Error::other(format!("QUIC open stream: {error}")))?;
+        let (send, recv) = match self.inner.open_bi().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                // Как в yggdrasil-go: если поток не открылся, соединение нужно
+                // закрыть, иначе оно остаётся жить и продолжает слать keepalive.
+                self.inner.close(1u32.into(), b"stream error");
+                return Err(io::Error::other(format!("QUIC open stream: {error}")));
+            }
+        };
         trace!(
             peer = %crate::config::hex(self.peer.as_bytes()),
             "quic: stream opened"
@@ -553,10 +557,10 @@ fn verify_peer(connection: &quinn::Connection, expected: PublicKey) -> bool {
     let Some(identity) = connection.peer_identity() else {
         return false;
     };
-    let Ok(identity) = identity.downcast::<quinn::rustls::crypto::Identity<'static>>() else {
+    let Ok(identity) = identity.downcast::<quinn::rustls::crypto::VerifiedIdentity<'static>>() else {
         return false;
     };
-    let quinn::rustls::crypto::Identity::X509(certificates) = *identity else {
+    let quinn::rustls::crypto::Identity::X509(certificates) = identity.identity else {
         return false;
     };
     tls::certificate_key(&certificates.end_entity) == Some(expected)

@@ -152,8 +152,8 @@ impl ServerVerifier for AcceptAnyServer {
         identity: &ServerIdentity<'a, '_>,
     ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
         // Идентичность проверяется после handshake по ключу источника
-        // yggdrasil-пакета.
-        Ok(VerifiedIdentity::assertion(identity.identity.clone()))
+        // yggdrasil-пакета; срок действия сертификата здесь ни на что не влияет.
+        Ok(VerifiedIdentity::assertion(identity.identity.clone(), None))
     }
 
     fn verify_tls12_signature(
@@ -191,7 +191,8 @@ impl ClientVerifier for AcceptAnyClient {
         &self,
         identity: &ClientIdentity<'a, '_>,
     ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
-        Ok(VerifiedIdentity::assertion(identity.identity.clone()))
+        // Подлинность клиента проверяет `meta`-handshake по ed25519-ключу.
+        Ok(VerifiedIdentity::assertion(identity.identity.clone(), None))
     }
 
     fn verify_tls12_signature(

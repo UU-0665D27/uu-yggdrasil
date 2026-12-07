@@ -45,13 +45,13 @@ impl GenConfArgs {
 /// Версия upstream-реализации, с которой сверяется протокол.
 pub const UPSTREAM_YGGDRASIL_GO_VERSION: &str = "0.5.15";
 /// Коммит `yggdrasil-go`, на который ориентирован этот код.
-pub const UPSTREAM_YGGDRASIL_GO_COMMIT: &str = "2c7f050";
+pub const UPSTREAM_YGGDRASIL_GO_COMMIT: &str = "c26760b";
 /// Коммит `ironwood`, на который ориентирован этот код.
 pub const UPSTREAM_IRONWOOD_COMMIT: &str = "0712ecc";
 
 const COMPATIBILITY_HELP: &str = "\
 Upstream compatibility:
-  yggdrasil-go 0.5.15 (2c7f050)
+  yggdrasil-go 0.5.15 (c26760b)
   ironwood 0712ecc
   wire protocol 0.5";
 

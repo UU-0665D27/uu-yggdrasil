@@ -5,33 +5,33 @@
 //!
 //! * подключение к пирам по URI/адресу ([`Yggdrasil::peer_uri`],
 //!   [`Yggdrasil::peer_tcp`]);
-//! * обычные [`tokio::net::TcpStream`]/[`tokio::net::UdpSocket`] внутри
-//!   yggdrasil-сети ([`Yggdrasil::tcp`], [`Yggdrasil::udp`]);
-//! * TCP/UDP-серверы и клиенты прямо в процессе, без TUN и портов ОС
-//!   ([`Yggdrasil::tcp_listen`], [`Yggdrasil::tcp_connect`],
-//!   [`Yggdrasil::udp_bind`]);
+//! * TCP/UDP внутри yggdrasil прямо в процессе, без TUN и портов ОС
+//!   ([`Yggdrasil::tcp_connect_ip`], [`Yggdrasil::tcp_connect_key`],
+//!   [`Yggdrasil::udp_connect_ip`], [`Yggdrasil::udp_connect_key`],
+//!   [`Yggdrasil::tcp_listen`], [`Yggdrasil::udp_bind`]);
 //! * `node_info` (JSON) и запрос `node_info` у другого узла.
 //!
-//! [`Yggdrasil::tcp`] и [`Yggdrasil::udp`] используют TUN
-//! (`YggdrasilConfig::tun`) и требуют `CAP_NET_ADMIN`/root. Пользовательский
-//! стек [`Yggdrasil::tcp_listen`]/[`Yggdrasil::udp_bind`] работает без TUN:
+//! Соединения и слушатели ([`Yggdrasil::tcp_connect_ip`] и остальные) работают
+//! через пользовательский TCP/IP-стек:
 //! IPv6-пакеты разбираются внутри процесса, а порт существует только в
-//! yggdrasil. TUN по умолчанию выключен; включить его можно через
-//! [`YggdrasilConfig::with_tun`].
+//! yggdrasil. TUN — отдельная, независимая опция ([`YggdrasilConfig::tun`]):
+//! она создаёт системный интерфейс и не требуется для этого API.
 //!
 //! ```no_run
 //! use std::net::Ipv6Addr;
 //! use uu_yggdrasil::{YggdrasilConfig, new};
 //!
 //! # async fn run() -> std::io::Result<()> {
-//! let mut config = YggdrasilConfig::default().with_tun();
+//! let mut config = YggdrasilConfig::default();
 //! config.node_info.include_peers = true;
 //! let yggdrasil = new(config).await?;
 //!
 //! yggdrasil
 //!     .peer_uri("tcp://127.0.0.1:7992?key=<64 hex>&priority=10")
 //!     .await?;
-//! let stream = yggdrasil.tcp("200::1".parse::<Ipv6Addr>().unwrap(), 80).await?;
+//! let stream = yggdrasil
+//!     .tcp_connect_ip("200::1".parse::<Ipv6Addr>().unwrap(), 80)
+//!     .await?;
 //! let info = yggdrasil.node_info();
 //! # let _ = (stream, info);
 //! # Ok(())
@@ -51,7 +51,6 @@ use crate::ironwood::{
 use crate::ws;
 use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value, json};
-use std::net::SocketAddrV6;
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -63,15 +62,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, lookup_host},
+    net::{TcpListener, TcpStream, lookup_host},
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
-
-pub use tokio::net::{TcpStream, UdpSocket};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -134,10 +131,12 @@ impl DebugRequest {
     }
 }
 
-/// Настройки TUN. Если `YggdrasilConfig::tun == None`, [`Yggdrasil::tcp`] и
-/// [`Yggdrasil::udp`] недоступны, но пользовательский стек
-/// ([`Yggdrasil::tcp_listen`], [`Yggdrasil::udp_bind`]), пиры и `node_info`
-/// работают.
+/// Настройки TUN.
+///
+/// TUN — независимая опция: она создаёт системный интерфейс для приложений,
+/// которые ходят по IPv6 через ОС. `tcp_connect_*`, [`Yggdrasil::tcp_listen`]
+/// и [`Yggdrasil::udp_bind`] работают без него.
+/// Если `YggdrasilConfig::tun == None`, интерфейс не создаётся.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
     /// Имя интерфейса (до 15 символов).
@@ -172,7 +171,7 @@ pub struct YggdrasilConfig {
     pub private_key: SigningKey,
     /// Параметры ironwood (таймауты, bloom и т.д.).
     pub network: Config,
-    /// Включить TUN и overlay TCP/UDP.
+    /// Создать системный TUN-интерфейс (независимо от in-app TCP/UDP).
     pub tun: Option<TunConfig>,
     /// Содержимое `node_info`.
     pub node_info: NodeInfoConfig,
@@ -232,7 +231,6 @@ pub(crate) struct Inner {
     key: PublicKey,
     address: Address,
     node_info: NodeInfoConfig,
-    tun_enabled: bool,
     addr_to_key: Arc<RwLock<HashMap<Address, PublicKey>>>,
     inproc: Mutex<Option<Engine>>,
     pending_packets: Mutex<HashMap<Address, Vec<Vec<u8>>>>,
@@ -307,7 +305,6 @@ impl Yggdrasil {
             key,
             address,
             node_info: config.node_info,
-            tun_enabled: config.tun.is_some(),
             addr_to_key: Arc::new(RwLock::new(HashMap::new())),
             inproc: Mutex::new(None),
             pending_packets: Mutex::new(HashMap::new()),
@@ -635,11 +632,10 @@ impl Yggdrasil {
     ///
     /// Это пользовательский TCP/IP-стек: клиенты из yggdrasil подключаются к
     /// этому порту обычным TCP, а приложение получает [`YggTcpStream`].
-    /// Одновременно с TUN этот режим пока не работает.
+    /// Работает независимо от того, создан ли системный TUN-интерфейс.
     ///
     /// # Errors
-    /// Порт `0`, порт уже занят внутри этого узла, включён TUN или стек не
-    /// запустился.
+    /// Порт `0` или порт уже занят внутри этого узла.
     pub async fn tcp_listen(&self, port: u16) -> io::Result<YggTcpListener> {
         debug!(port, address = %self.address(), "yggdrasil: TCP listen");
         if port == 0 {
@@ -648,41 +644,22 @@ impl Yggdrasil {
                 "TCP port must not be zero",
             ));
         }
-        self.inner.start_inproc()?.tcp_listen(port).await
+        self.inner.start_inproc().tcp_listen(port).await
     }
 
-    /// Подключиться по TCP через пользовательский стек по адресу `[IPv6]:port`.
+    /// Подключиться по TCP по IPv6-адресу.
     ///
-    /// Удобная обёртка над [`Self::tcp_connect`], принимающая адрес и порт
-    /// одним объектом [`SocketAddrV6`] (или любым типом, конвертируемым в него).
-    ///
-    /// # Errors
-    ///
-    /// Возвращает ошибку, если:
-    /// - адрес не является IPv6 (`yggdrasil` работает только поверх IPv6);
-    /// - порт равен `0`;
-    /// - не удалось найти ключ для адресата ([`Self::inner::ensure_key`]);
-    /// - инициализация in-process стека (`start_inproc`) завершилась ошибкой;
-    /// - установка TCP-соединения превысила таймаут или была разорвана.
-    ///
-    /// # See also
-    ///
-    /// - [`Self::tcp_connect`] — если адрес и порт передаются раздельно.
-    pub async fn tcp_connect_addr<I: Into<SocketAddrV6>>(
-        &self,
-        addr: I,
-    ) -> io::Result<YggTcpStream> {
-        let addr = addr.into();
-        let ip = *addr.ip(); // &Ipv6Addr -> Ipv6Addr  (нужен deref!)
-        let port = addr.port(); // u16
-        self.tcp_connect(ip, port).await
-    }
-
-    /// Подключиться по TCP через пользовательский стек, без TUN.
+    /// Выполняет path-lookup адреса, затем открывает соединение через
+    /// пользовательский стек (без TUN). Если ключ узла уже известен,
+    /// используйте [`Self::tcp_connect_key`].
     ///
     /// # Errors
     /// IPv4-адрес, порт `0`, lookup или таймаут установки соединения.
-    pub async fn tcp_connect<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<YggTcpStream> {
+    pub async fn tcp_connect_ip<I: Into<IpAddr>>(
+        &self,
+        ip: I,
+        port: u16,
+    ) -> io::Result<YggTcpStream> {
         let ip = match ip.into() {
             IpAddr::V6(ip) => ip,
             IpAddr::V4(_) => {
@@ -703,10 +680,40 @@ impl Yggdrasil {
             dest = %ip,
             port,
             key = %hex(key.as_bytes()),
-            "yggdrasil: TCP connect"
+            "yggdrasil: TCP connect by address"
         );
         self.inner
-            .start_inproc()?
+            .start_inproc()
+            .tcp_connect(ip, port, Some(key))
+            .await
+    }
+
+    /// Подключиться по TCP по публичному ключу узла.
+    ///
+    /// Адрес назначения вычисляется из ключа, path-lookup не нужен.
+    ///
+    /// # Errors
+    /// Порт `0`, таймаут установки соединения или разрыв.
+    pub async fn tcp_connect_key(
+        &self,
+        key: PublicKey,
+        port: u16,
+    ) -> io::Result<YggTcpStream> {
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP port must not be zero",
+            ));
+        }
+        let ip = self.inner.map_key(key);
+        debug!(
+            dest = %ip,
+            port,
+            key = %hex(key.as_bytes()),
+            "yggdrasil: TCP connect by key"
+        );
+        self.inner
+            .start_inproc()
             .tcp_connect(ip, port, Some(key))
             .await
     }
@@ -714,8 +721,7 @@ impl Yggdrasil {
     /// Слушать UDP-порт внутри yggdrasil, не занимая порт ОС.
     ///
     /// # Errors
-    /// Порт `0`, порт уже занят внутри этого узла, включён TUN или стек не
-    /// запустился.
+    /// Порт `0` или порт уже занят внутри этого узла.
     pub async fn udp_bind(&self, port: u16) -> io::Result<YggUdpSocket> {
         debug!(port, address = %self.address(), "yggdrasil: UDP bind");
         if port == 0 {
@@ -725,8 +731,67 @@ impl Yggdrasil {
             ));
         }
         self.inner
-            .start_inproc()?
+            .start_inproc()
             .udp_bind(port, Arc::clone(&self.inner))
+            .await
+    }
+
+    /// Открыть connected UDP-сокет по IPv6-адресу.
+    ///
+    /// Выполняет path-lookup адреса и возвращает [`YggUdpSocket`] с адресом по
+    /// умолчанию: [`YggUdpSocket::send`]/[`YggUdpSocket::recv`] работают без
+    /// явной адресации. Стек in-process, TUN не нужен.
+    ///
+    /// # Errors
+    /// IPv4-адрес, порт `0` или адрес не найден path-lookup'ом.
+    pub async fn udp_connect_ip<I: Into<IpAddr>>(
+        &self,
+        ip: I,
+        port: u16,
+    ) -> io::Result<YggUdpSocket> {
+        let ip = match ip.into() {
+            IpAddr::V6(ip) => ip,
+            IpAddr::V4(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "yggdrasil uses IPv6 addresses",
+                ));
+            }
+        };
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP port must not be zero",
+            ));
+        }
+        self.inner.ensure_key(ip).await?;
+        self.inner
+            .start_inproc()
+            .udp_connect(ip, port, Arc::clone(&self.inner))
+            .await
+    }
+
+    /// Открыть connected UDP-сокет по публичному ключу узла.
+    ///
+    /// Адрес назначения вычисляется из ключа, path-lookup не нужен.
+    ///
+    /// # Errors
+    /// Порт `0` или пользовательский стек остановлен.
+    pub async fn udp_connect_key(
+        &self,
+        key: PublicKey,
+        port: u16,
+    ) -> io::Result<YggUdpSocket> {
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP port must not be zero",
+            ));
+        }
+        let ip = self.inner.map_key(key);
+        self.inner
+            .start_inproc()
+            .udp_connect(ip, port, Arc::clone(&self.inner))
             .await
     }
 
@@ -739,48 +804,6 @@ impl Yggdrasil {
     /// Ошибка создания TLS-сертификата или QUIC-endpoint'а.
     pub fn quic(&self) -> io::Result<crate::quic::YggdrasilQuic> {
         crate::quic::YggdrasilQuic::new(&self.inner)
-    }
-
-    /// Открыть TCP-соединение внутри yggdrasil-сети.
-    ///
-    /// # Errors
-    /// TUN выключен, адрес не найден path-lookup'ом, либо ошибка ОС.
-    pub async fn tcp<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<TcpStream> {
-        let ip = match ip.into() {
-            IpAddr::V6(ip) => ip,
-            IpAddr::V4(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "yggdrasil uses IPv6 addresses",
-                ));
-            }
-        };
-        self.inner.require_tun()?;
-        self.inner.ensure_key(ip).await?;
-        TcpStream::connect(SocketAddr::new(IpAddr::V6(ip), port)).await
-    }
-
-    /// Открыть connected UDP-сокет внутри yggdrasil-сети.
-    ///
-    /// # Errors
-    /// TUN выключен, адрес не найден path-lookup'ом, либо ошибка ОС.
-    pub async fn udp<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<UdpSocket> {
-        let ip = match ip.into() {
-            IpAddr::V6(ip) => ip,
-            IpAddr::V4(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "yggdrasil uses IPv6 addresses",
-                ));
-            }
-        };
-        self.inner.require_tun()?;
-        self.inner.ensure_key(ip).await?;
-        let socket = UdpSocket::bind("[::]:0").await?;
-        socket
-            .connect(SocketAddr::new(IpAddr::V6(ip), port))
-            .await?;
-        Ok(socket)
     }
 
     /// `node_info` этого узла. Если в конфиге включён `include_peers`,
@@ -1268,30 +1291,13 @@ impl Inner {
             .remove(&(key, request));
     }
 
-    fn require_tun(&self) -> io::Result<()> {
-        if self.tun_enabled {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TUN is disabled; set YggdrasilConfig::tun",
-            ))
-        }
-    }
-
-    fn start_inproc(&self) -> io::Result<Engine> {
-        if self.tun_enabled {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "in-process TCP/UDP cannot be combined with TUN yet",
-            ));
-        }
+    fn start_inproc(&self) -> Engine {
         let mut current = self
             .inproc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(engine) = current.as_ref() {
-            return Ok(engine.clone());
+            return engine.clone();
         }
         debug!(address = %Ipv6Addr::from(self.address), "yggdrasil: starting in-process stack");
         let (engine, tasks) = Engine::start(
@@ -1306,7 +1312,16 @@ impl Inner {
             .extend(tasks);
         *current = Some(engine.clone());
         drop(current);
-        Ok(engine)
+        engine
+    }
+
+    fn map_key(&self, key: PublicKey) -> Ipv6Addr {
+        let addr = addr_for_key(key.as_bytes());
+        self.addr_to_key
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(addr, key);
+        Ipv6Addr::from(addr)
     }
 
     pub(crate) async fn ensure_key(&self, ip: Ipv6Addr) -> io::Result<PublicKey> {
@@ -1783,7 +1798,6 @@ mod tests {
             key: config.private_key.verifying_key(),
             address: addr_for_key(config.private_key.verifying_key().as_bytes()),
             node_info: info,
-            tun_enabled: false,
             addr_to_key: Arc::new(RwLock::new(HashMap::new())),
             inproc: Mutex::new(None),
             pending_packets: Mutex::new(HashMap::new()),
@@ -1813,7 +1827,6 @@ mod tests {
                 privacy: true,
                 include_peers: false,
             },
-            tun_enabled: false,
             addr_to_key: Arc::new(RwLock::new(HashMap::new())),
             inproc: Mutex::new(None),
             pending_packets: Mutex::new(HashMap::new()),
@@ -1828,14 +1841,6 @@ mod tests {
         let value = inner.node_info_json();
         assert!(value.get("buildname").is_none());
         assert!(value.get("peers").is_none());
-    }
-
-    #[tokio::test]
-    async fn overlay_sockets_require_tun() {
-        let node = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
-        let err = node.tcp(Ipv6Addr::LOCALHOST, 1).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        node.close();
     }
 }
 
@@ -2003,7 +2008,7 @@ mod live_tests {
             listener.local_addr(),
             SocketAddr::new(IpAddr::V6(a.address()), port)
         );
-        let mut client = timeout(Duration::from_secs(5), b.tcp_connect(a.address(), port))
+        let mut client = timeout(Duration::from_secs(5), b.tcp_connect_ip(a.address(), port))
             .await
             .expect("connect timeout")
             .expect("connect");
@@ -2063,6 +2068,88 @@ mod live_tests {
         assert_eq!(&buf[..n], b"world");
         assert_eq!(from, dest);
         assert_eq!(from_key, Some(a.public_key()));
+        a.close();
+        b.close();
+    }
+
+    #[tokio::test]
+    async fn inproc_tcp_connect_by_key() {
+        let (a, b) = connect_pair().await;
+        let port = inproc_port();
+        let mut listener = a.tcp_listen(port).await.expect("tcp_listen");
+        let mut client = timeout(
+            Duration::from_secs(5),
+            b.tcp_connect_key(a.public_key(), port),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+        assert_eq!(client.peer_key(), Some(a.public_key()));
+        let (mut server, _peer, _key) = timeout(Duration::from_secs(5), listener.accept_with_key())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+
+        client.write_all(b"key").await.unwrap();
+        let mut buf = [0u8; 3];
+        timeout(Duration::from_secs(5), server.read_exact(&mut buf))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        assert_eq!(&buf, b"key");
+        a.close();
+        b.close();
+    }
+
+    #[tokio::test]
+    async fn inproc_udp_connect_by_ip() {
+        let (a, b) = connect_pair().await;
+        let a_port = inproc_port();
+        let mut server = a.udp_bind(a_port).await.expect("udp_bind");
+        let mut client = b
+            .udp_connect_ip(a.address(), a_port)
+            .await
+            .expect("udp_connect_ip");
+        assert_eq!(
+            client.peer_addr(),
+            Some(SocketAddr::new(IpAddr::V6(a.address()), a_port))
+        );
+
+        client.send(b"ip").await.unwrap();
+        let mut buf = [0u8; 8];
+        let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut buf))
+            .await
+            .expect("recv timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ip");
+
+        server.send_to(b"ok", from).await.unwrap();
+        let n = timeout(Duration::from_secs(5), client.recv(&mut buf))
+            .await
+            .expect("recv timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        a.close();
+        b.close();
+    }
+
+    #[tokio::test]
+    async fn inproc_udp_connect_by_key() {
+        let (a, b) = connect_pair().await;
+        let a_port = inproc_port();
+        let mut server = a.udp_bind(a_port).await.expect("udp_bind");
+        let client = b
+            .udp_connect_key(a.public_key(), a_port)
+            .await
+            .expect("udp_connect_key");
+
+        client.send(b"key").await.unwrap();
+        let mut buf = [0u8; 8];
+        let (n, _from) = timeout(Duration::from_secs(5), server.recv_from(&mut buf))
+            .await
+            .expect("recv timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], b"key");
         a.close();
         b.close();
     }

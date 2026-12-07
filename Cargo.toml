@@ -31,15 +31,23 @@ getifaddrs = "0.6"
 getrandom = "0.4.4"
 glob-match = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-quinn = { git = "https://github.com/iadev09/quinn", branch = "rustls-0.24-upgrade", default-features = false, features = ["runtime-tokio", "rustls-ring", "tracing-log"] }
-# rustls PR #2617 (`InvalidSniPolicy`) is merged into rustls main, which the
-# quinn PR above already tracks. This direct dependency is for the ring
-# `CryptoProvider`, which rustls 0.24 moved out of the `rustls` crate.
-rustls-ring = { git = "https://github.com/rustls/rustls", branch = "main", default-features = false, features = ["std"] }
+# QUIC needs the rustls 0.24 development API (`InvalidSniPolicy` for yggquic's
+# hex-public-key SNI, expiry on `VerifiedIdentity`). crates.io has no quinn
+# release for rustls 0.24, while quinn 0.11 uses rustls 0.23, which rejects
+# that SNI. Pin the fork's revision so `cargo update` does not follow a branch.
+quinn = { git = "https://github.com/iadev09/quinn", rev = "0c148f18c2cb7dc59a9e4708e69d8bfee4484dc1", default-features = false, features = ["runtime-tokio", "rustls-ring", "tracing-log"] }
+# rustls 0.24 moved the ring provider into this crate. It must come from the
+# same git revision as `rustls` below, otherwise the `CryptoProvider` types
+# belong to different crate instances.
+rustls-ring = { git = "https://github.com/iadev09/rustls", rev = "105b4f8fdcc0fee06e2eeea04672bc9367f347d5", default-features = false, features = ["std"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
-# TLS for Go-compatible multicast links. This is deliberately a separate
-# stable rustls version from the git build used by quinn above.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS for Go-compatible multicast/WS links. This is deliberately a separate
+# stable rustls version from the git build used by quinn above. The crypto
+# provider is `rustls-pure`: a pure-Rust provider with post-quantum
+# X25519MLKEM768, because rustls 0.23.48 deprecated the built-in *ring*
+# provider (no post-quantum support) and aws-lc-rs needs a C toolchain.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pure = "0.15.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -53,7 +61,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "socket-udp",
 ] }
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.20", features = ["io-util"] }
 toml = "1.2"
@@ -61,6 +69,14 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tun = { version = "0.8.16", features = ["async"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# `quinn` declares rustls from `rustls/rustls` `main`, where `rustls-ring` has
+# since been removed. Redirect that source to a mirror pinned at the same
+# commit so `cargo update` stays reproducible. Cargo rejects a patch whose
+# source URL is identical to the original, hence the mirror.
+[patch."https://github.com/rustls/rustls"]
+rustls = { git = "https://github.com/iadev09/rustls", rev = "105b4f8fdcc0fee06e2eeea04672bc9367f347d5" }
+rustls-ring = { git = "https://github.com/iadev09/rustls", rev = "105b4f8fdcc0fee06e2eeea04672bc9367f347d5" }
 
 [dev-dependencies]
 rayon = "1.12.0"
