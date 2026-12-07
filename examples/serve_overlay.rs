@@ -37,6 +37,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.node_info.uu = UuNodeInfo {
             enabled: true,
             autopeering: vec![uri.clone()],
+            include_peers: true,
         };
     }
     let node = Yggdrasil::new(config).await?;

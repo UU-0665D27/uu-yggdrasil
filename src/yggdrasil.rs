@@ -160,8 +160,7 @@ impl Default for TunConfig {
 /// Наше расширение `node_info`: раздел `uu`.
 ///
 /// В отличие от произвольных полей [`NodeInfoConfig::fields`], этот раздел
-/// типизирован. Сейчас он содержит только адреса автопиринга; исходная
-/// Go-версия эти поля игнорирует.
+/// типизирован. Исходная Go-версия эти поля игнорирует.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UuNodeInfo {
@@ -171,6 +170,11 @@ pub struct UuNodeInfo {
     /// Адреса подключения (`tcp://…`, `ws://…`, `quic://…`), по которым
     /// другие узлы могут достучаться до этого узла.
     pub autopeering: Vec<String>,
+    /// Публиковать в `uu` массив `peers` с текущими прямыми пирами:
+    /// ключ, URI подключения и причина. URI с паролем не публикуется.
+    /// В JSON не сериализуется.
+    #[serde(skip)]
+    pub include_peers: bool,
 }
 
 impl UuNodeInfo {
@@ -321,6 +325,9 @@ pub(crate) struct Inner {
     connected_uris: Mutex<HashMap<String, PublicKey>>,
     /// Причина подключения для каждого известного пира.
     peer_origins: Mutex<HashMap<PublicKey, PeerOrigin>>,
+    /// URI, по которому мы подключились к пиру (без пароля). Для входящих
+    /// соединений остаётся пустым: их listen-адрес нам неизвестен.
+    peer_uris: Mutex<HashMap<PublicKey, String>>,
     multicast: Mutex<Option<crate::multicast::Multicast>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
@@ -397,6 +404,7 @@ impl Yggdrasil {
             pending_debug: Mutex::new(HashMap::new()),
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
+            peer_uris: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -982,7 +990,7 @@ impl Inner {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
         stream.set_nodelay(true)?;
 
-        match parsed.scheme {
+        let info = match parsed.scheme {
             PeerScheme::Tcp => {
                 self.connect_stream(
                     stream,
@@ -992,7 +1000,7 @@ impl Inner {
                     parsed.priority,
                     origin,
                 )
-                .await
+                .await?
             }
             PeerScheme::Ws => {
                 let websocket = timeout(CONNECT_TIMEOUT, ws::client(stream, &parsed.request_uri()))
@@ -1008,7 +1016,7 @@ impl Inner {
                     parsed.priority,
                     origin,
                 )
-                .await
+                .await?
             }
             PeerScheme::Wss => {
                 let tls = timeout(
@@ -1030,9 +1038,16 @@ impl Inner {
                     parsed.priority,
                     origin,
                 )
-                .await
+                .await?
             }
+        };
+        // URI с паролем не публикуем: за ним может стоять приватный хост.
+        if parsed.password.is_empty() {
+            self.record_peer_uri(info.key, parsed.connection_uri(info.key));
+        } else {
+            self.forget_peer_uri(info.key);
         }
+        Ok(info)
     }
 
     async fn connect_peer(
@@ -1047,8 +1062,15 @@ impl Inner {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
         stream.set_nodelay(true)?;
-        self.connect_stream(stream, addr, expected, password, priority, origin)
-            .await
+        let info = self
+            .connect_stream(stream, addr, expected, password, priority, origin)
+            .await?;
+        if password.is_empty() {
+            self.record_peer_uri(info.key, tcp_uri(addr, info.key));
+        } else {
+            self.forget_peer_uri(info.key);
+        }
+        Ok(info)
     }
 
     async fn connect_stream<S>(
@@ -1115,6 +1137,22 @@ impl Inner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, origin);
+    }
+
+    /// Запомнить URI, по которому мы подключились к пиру.
+    pub(crate) fn record_peer_uri(&self, key: PublicKey, uri: String) {
+        self.peer_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, uri);
+    }
+
+    /// Убрать URI пира, например при переподключении через пароль.
+    pub(crate) fn forget_peer_uri(&self, key: PublicKey) {
+        self.peer_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
     }
 
     /// Запросить `node_info` у пира. Используется публичным API и
@@ -1249,10 +1287,44 @@ impl Inner {
             obj.insert("buildplatform".to_owned(), json!(std::env::consts::OS));
             obj.insert("buildarch".to_owned(), json!(std::env::consts::ARCH));
         }
-        if self.node_info.uu.enabled
-            && let Ok(uu) = serde_json::to_value(&self.node_info.uu)
-        {
-            obj.insert("uu".to_owned(), uu);
+        if self.node_info.uu.enabled {
+            // Адреса с паролем не публикуем: за ними может стоять приватный хост.
+            let mut info = self.node_info.uu.clone();
+            info.autopeering.retain(|uri| !uri_has_password(uri));
+            if let Ok(mut uu) = serde_json::to_value(&info) {
+                if info.include_peers
+                    && let Some(map) = uu.as_object_mut()
+                {
+                    let origins = self
+                        .peer_origins
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let uris = self
+                        .peer_uris
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let peers: Vec<Value> = self
+                        .node
+                        .peer_keys()
+                        .into_iter()
+                        .map(|key| {
+                            let mut peer = Map::new();
+                            peer.insert("key".to_owned(), json!(hex(key.as_bytes())));
+                            if let Some(uri) = uris.get(&key) {
+                                peer.insert("uri".to_owned(), json!(uri));
+                            }
+                            if let Some(origin) = origins.get(&key) {
+                                peer.insert("origin".to_owned(), json!(origin.as_str()));
+                            }
+                            Value::Object(peer)
+                        })
+                        .collect();
+                    map.insert("peers".to_owned(), Value::Array(peers));
+                }
+                obj.insert("uu".to_owned(), uu);
+            }
         }
         if self.node_info.include_peers {
             let peers: Vec<Value> = self
@@ -1935,6 +2007,30 @@ impl PeerUri {
         })
     }
 
+    /// URI для публикации в `uu.peers`: без пароля, с фактическим ключом.
+    fn connection_uri(&self, key: PublicKey) -> String {
+        use std::fmt::Write as _;
+
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let mut query = format!("key={}", hex(key.as_bytes()));
+        if self.priority != 0 {
+            let _ = write!(query, "&priority={}", self.priority);
+        }
+        if let Some(sni) = &self.sni {
+            let _ = write!(query, "&sni={sni}");
+        }
+        format!(
+            "{}://{host}:{}{}?{query}",
+            self.scheme.as_str(),
+            self.port,
+            self.path
+        )
+    }
+
     fn request_uri(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
@@ -1957,6 +2053,27 @@ impl PeerUri {
             self.port
         )
     }
+}
+
+/// TCP-URI для пира, подключённого по голому адресу (без строки URI).
+pub(crate) fn tcp_uri(addr: SocketAddr, key: PublicKey) -> String {
+    let host = match addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    format!("tcp://{host}:{}?key={}", addr.port(), hex(key.as_bytes()))
+}
+
+/// Есть ли в query URI непустой параметр `password`.
+fn uri_has_password(uri: &str) -> bool {
+    let Some((_, query)) = uri.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query.split('&').any(|item| {
+        item.split_once('=')
+            .is_some_and(|(name, value)| name == "password" && !value.is_empty())
+    })
 }
 
 async fn resolve_first(host: &str, port: u16) -> io::Result<SocketAddr> {
@@ -2061,6 +2178,7 @@ mod tests {
             pending_debug: Mutex::new(HashMap::new()),
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
+            peer_uris: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -2093,6 +2211,7 @@ mod tests {
             pending_debug: Mutex::new(HashMap::new()),
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
+            peer_uris: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -2119,6 +2238,7 @@ mod tests {
             pending_debug: Mutex::new(HashMap::new()),
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
+            peer_uris: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -2131,6 +2251,7 @@ mod tests {
             uu: UuNodeInfo {
                 enabled: true,
                 autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+                include_peers: false,
             },
             ..NodeInfoConfig::default()
         });
@@ -2147,6 +2268,7 @@ mod tests {
             uu: UuNodeInfo {
                 enabled: false,
                 autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+                include_peers: false,
             },
             ..NodeInfoConfig::default()
         });
@@ -2273,6 +2395,7 @@ mod live_tests {
         b_config.node_info.uu = UuNodeInfo {
             enabled: true,
             autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+            include_peers: false,
         };
         let b = Yggdrasil::new(b_config).await.unwrap();
         let addr = b
@@ -2294,6 +2417,109 @@ mod live_tests {
         );
         let uu = UuNodeInfo::from_node_info(&info);
         assert_eq!(uu.autopeering, vec!["tcp://127.0.0.1:1234"]);
+        a.close();
+        b.close();
+    }
+
+    #[tokio::test]
+    async fn node_info_uu_peers_lists_direct_peers() {
+        let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let a_addr = a
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let mut b_config = YggdrasilConfig::default();
+        b_config.node_info.uu = UuNodeInfo {
+            enabled: true,
+            autopeering: Vec::new(),
+            include_peers: true,
+        };
+        let b = Yggdrasil::new(b_config).await.unwrap();
+        b.peer_tcp(a_addr.ip(), a_addr.port())
+            .await
+            .expect("peer_tcp");
+
+        let info = a
+            .node_info_for(b.public_key())
+            .await
+            .expect("node_info_for");
+        let peers = info
+            .pointer("/uu/peers")
+            .and_then(Value::as_array)
+            .expect("uu.peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].get("key"),
+            Some(&json!(hex(a.public_key().as_bytes())))
+        );
+        assert_eq!(
+            peers[0].get("uri"),
+            Some(&json!(format!(
+                "tcp://{a_addr}?key={}",
+                hex(a.public_key().as_bytes())
+            )))
+        );
+        assert_eq!(peers[0].get("origin"), Some(&json!("explicit")));
+        assert!(peers[0].get("address").is_none());
+
+        // Выключенный переключатель не добавляет `peers` в `uu`.
+        let mut c_config = YggdrasilConfig::default();
+        c_config.node_info.uu = UuNodeInfo {
+            enabled: true,
+            autopeering: Vec::new(),
+            include_peers: false,
+        };
+        let c = Yggdrasil::new(c_config).await.unwrap();
+        assert!(c.node_info().pointer("/uu/peers").is_none());
+
+        a.close();
+        b.close();
+        c.close();
+    }
+
+    #[tokio::test]
+    async fn node_info_uu_peers_omits_password_uris() {
+        let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let a_addr = a
+            .listen_uri("tcp://127.0.0.1:0?password=secret")
+            .await
+            .unwrap();
+        let mut b_config = YggdrasilConfig::default();
+        b_config.node_info.uu = UuNodeInfo {
+            enabled: true,
+            autopeering: vec![
+                "tcp://public.example:1".to_owned(),
+                "tcp://private.example:2?password=secret".to_owned(),
+            ],
+            include_peers: true,
+        };
+        let b = Yggdrasil::new(b_config).await.unwrap();
+        let uri = format!(
+            "tcp://{a_addr}?key={}&password=secret",
+            hex(a.public_key().as_bytes())
+        );
+        b.peer_uri(&uri).await.expect("peer_uri");
+
+        let info = a
+            .node_info_for(b.public_key())
+            .await
+            .expect("node_info_for");
+        let peers = info
+            .pointer("/uu/peers")
+            .and_then(Value::as_array)
+            .expect("uu.peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].get("key"),
+            Some(&json!(hex(a.public_key().as_bytes())))
+        );
+        // URI с паролем не публикуется: за ним может стоять приватный хост.
+        assert!(peers[0].get("uri").is_none());
+        assert_eq!(
+            info.pointer("/uu/autopeering"),
+            Some(&json!(["tcp://public.example:1"]))
+        );
+
         a.close();
         b.close();
     }
@@ -2329,6 +2555,7 @@ mod live_tests {
         b_config.node_info.uu = UuNodeInfo {
             enabled: true,
             autopeering: vec![c_uri],
+            include_peers: false,
         };
         let b = Yggdrasil::new(b_config).await.unwrap();
         let b_addr = b

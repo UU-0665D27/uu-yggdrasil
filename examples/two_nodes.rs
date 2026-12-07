@@ -41,6 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     b_config.node_info.uu = UuNodeInfo {
         enabled: true,
         autopeering: vec![format!("tcp://127.0.0.1:{PEER_PORT}")],
+        include_peers: false,
     };
     let b = Yggdrasil::new(b_config).await?;
 

@@ -46,7 +46,7 @@ use crate::{
         link::{LINK_VERSION_MAJOR, LINK_VERSION_MINOR},
         public_key_from_bytes, spawn_conn,
     },
-    yggdrasil::{Inner, PeerOrigin},
+    yggdrasil::{Inner, PeerOrigin, tcp_uri},
 };
 
 const MULTICAST_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x0114);
@@ -952,6 +952,12 @@ async fn connect_tls(
         ));
     }
     inner.record_peer_origin(expected, PeerOrigin::Multicast);
+    // Multicast с паролем считаем приватным: URI не публикуем.
+    if password.is_empty() {
+        inner.record_peer_uri(expected, tcp_uri(SocketAddr::V6(address), expected));
+    } else {
+        inner.forget_peer_uri(expected);
+    }
     let node = Arc::clone(inner.node());
     tokio::spawn(async move {
         let _ = spawn_conn(node, expected, Box::new(stream), priority).await;

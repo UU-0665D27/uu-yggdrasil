@@ -12,9 +12,14 @@
 //! без источника адресов двум узлам неоткуда узнать друг о друге.
 
 use ed25519_dalek::VerifyingKey;
-use std::{env, error::Error, net::Ipv4Addr, time::Duration};
+use std::{
+    env,
+    error::Error,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::time::sleep;
-use uu_yggdrasil::{PeerOrigin, UuNodeInfo, Yggdrasil, YggdrasilConfig, config};
+use uu_yggdrasil::{NodeInfoConfig, PeerOrigin, UuNodeInfo, Yggdrasil, YggdrasilConfig, config};
 
 const RENDEZVOUS_PORT: u16 = 18001;
 const A_PORT: u16 = 18002;
@@ -30,70 +35,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| "tcp://37.186.113.100:1514".to_owned());
     let seconds: u64 = args.next().map_or(Ok(900), |value| value.parse())?;
 
-    // B — цель autopeering. Слушает заранее известный порт.
-    // Свой uu-список пуст: его читают другие, а публиковать нечего.
-    let mut b_config = uu_config();
-    b_config.node_info.uu = UuNodeInfo {
-        enabled: true,
-        autopeering: Vec::new(),
-    };
-    let b = Yggdrasil::new(b_config).await?;
-    let b_addr = b
-        .listen_tcp(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, B_PORT)))
-        .await?;
-    let b_uri = format!(
-        "tcp://{b_addr}?key={}",
-        config::hex(b.public_key().as_bytes())
-    );
-
+    // B — цель autopeering. Свой uu-список пуст: его читают другие.
+    let (b, b_addr) = spawn_node(B_PORT, uu_node_info(Vec::new())).await?;
+    let b_uri = uri(&b, b_addr);
     // A — узел, который должен найти B через autopeering.
-    let mut a_config = uu_config();
-    a_config.node_info.uu = UuNodeInfo {
-        enabled: true,
-        autopeering: Vec::new(),
-    };
-    let a = Yggdrasil::new(a_config).await?;
-    let a_addr = a
-        .listen_tcp(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, A_PORT)))
-        .await?;
-
+    let (a, a_addr) = spawn_node(A_PORT, uu_node_info(Vec::new())).await?;
     // R — локальный uu-rendezvous. Публикует адрес B.
-    let mut r_config = uu_config();
-    r_config.node_info.uu = UuNodeInfo {
-        enabled: true,
-        autopeering: vec![b_uri],
-    };
-    let r = Yggdrasil::new(r_config).await?;
-    let r_addr = r
-        .listen_tcp(std::net::SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            RENDEZVOUS_PORT,
-        )))
-        .await?;
-    let r_uri = format!(
-        "tcp://{r_addr}?key={}",
-        config::hex(r.public_key().as_bytes())
-    );
+    let (r, r_addr) = spawn_node(RENDEZVOUS_PORT, uu_node_info(vec![b_uri])).await?;
+    let r_uri = uri(&r, r_addr);
 
     // Оба тестовых узла — к публичному пиру.
     for (name, node) in [("A", &a), ("B", &b)] {
-        let peer = node.peer_uri(&public_peer).await?;
-        eprintln!(
-            "{name}: public peer {} via {} (origin {})",
-            config::hex(peer.key.as_bytes()),
-            peer.address,
-            peer.origin
-        );
+        log_peer(name, node, &public_peer, "public peer").await?;
     }
-
     // A -> R: bootstrap для чтения uu-списка.
-    let peer = a.peer_uri(&r_uri).await?;
-    eprintln!(
-        "A: rendezvous {} via {} (origin {})",
-        config::hex(peer.key.as_bytes()),
-        peer.address,
-        peer.origin
-    );
+    log_peer("A", &a, &r_uri, "rendezvous").await?;
 
     eprintln!(
         "A: key={} addr={a_addr}",
@@ -108,6 +64,63 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config::hex(r.public_key().as_bytes())
     );
 
+    if !wait_for_autopeer(&a, &b, seconds).await {
+        eprintln!("A: autopeering link to B was not established");
+    }
+    a.close();
+    b.close();
+    r.close();
+    Ok(())
+}
+
+async fn spawn_node(port: u16, uu: UuNodeInfo) -> Result<(Yggdrasil, SocketAddr), Box<dyn Error>> {
+    let config = YggdrasilConfig {
+        autopeer_interval: Some(AUTOPEER_INTERVAL),
+        node_info: NodeInfoConfig {
+            uu,
+            ..NodeInfoConfig::default()
+        },
+        ..YggdrasilConfig::default()
+    };
+    let node = Yggdrasil::new(config).await?;
+    let addr = node
+        .listen_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .await?;
+    Ok((node, addr))
+}
+
+const fn uu_node_info(autopeering: Vec<String>) -> UuNodeInfo {
+    UuNodeInfo {
+        enabled: true,
+        autopeering,
+        include_peers: true,
+    }
+}
+
+fn uri(node: &Yggdrasil, addr: SocketAddr) -> String {
+    format!(
+        "tcp://{addr}?key={}",
+        config::hex(node.public_key().as_bytes())
+    )
+}
+
+async fn log_peer(
+    name: &str,
+    node: &Yggdrasil,
+    uri: &str,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let peer = node.peer_uri(uri).await?;
+    eprintln!(
+        "{name}: {label} {} via {} (origin {})",
+        config::hex(peer.key.as_bytes()),
+        peer.address,
+        peer.origin
+    );
+    Ok(())
+}
+
+async fn wait_for_autopeer(a: &Yggdrasil, b: &Yggdrasil, seconds: u64) -> bool {
     let b_key = b.public_key();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     let mut reported = false;
@@ -127,21 +140,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         sleep(Duration::from_secs(5)).await;
     }
-
-    if !reported {
-        eprintln!("A: autopeering link to B was not established");
-    }
-    a.close();
-    b.close();
-    r.close();
-    Ok(())
-}
-
-fn uu_config() -> YggdrasilConfig {
-    YggdrasilConfig {
-        autopeer_interval: Some(AUTOPEER_INTERVAL),
-        ..YggdrasilConfig::default()
-    }
+    reported
 }
 
 fn format_origins(origins: &[(VerifyingKey, PeerOrigin)]) -> Vec<(String, &'static str)> {

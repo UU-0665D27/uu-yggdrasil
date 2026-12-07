@@ -77,6 +77,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     b_config.node_info.uu = UuNodeInfo {
         enabled: true,
         autopeering: vec![format!("tcp://127.0.0.1:{PEER_PORT}")],
+        include_peers: false,
     };
     let b = Yggdrasil::new(b_config).await?;
 
@@ -253,6 +254,7 @@ let mut config = YggdrasilConfig::default();
 config.node_info.uu = UuNodeInfo {
     enabled: true,
     autopeering: vec!["tcp://example.com:17992".to_owned()],
+    include_peers: false,
 };
 ```
 
@@ -260,6 +262,51 @@ config.node_info.uu = UuNodeInfo {
 - `UuNodeInfo::from_node_info` разбирает раздел из `node_info` пира.
 - `yggdrasil-go` раздел `uu` не знает и просто сохраняет/игнорирует как
   произвольное поле JSON.
+- Адреса, в query которых есть непустой `password=`, **не публикуются**:
+  пароль обычно означает приватный хост, и палить его адрес нельзя.
+  Фильтр применяется при эмиссии `node_info`, в конфиге адрес остаётся.
+
+### `uu.peers`
+
+Переключатель `UuNodeInfo::include_peers` добавляет в `uu` список
+текущих прямых пиров:
+
+```json
+{
+  "uu": {
+    "autopeering": ["tcp://example.com:17992"],
+    "peers": [
+      {
+        "key": "2a038bfc…",
+        "uri": "tcp://peer.example.net:1514?key=2a038bfc…",
+        "origin": "explicit"
+      }
+    ]
+  }
+}
+```
+
+- `peers` — только прямые линки (как `peer_keys`), без транзитных узлов.
+- `uri` — URI, по которому **мы** подключились к пиру, без пароля.
+  Публикуется не IPv6-адрес в overlay, а реальный транспортный адрес.
+- Для входящих соединений `uri` отсутствует: listen-адрес подключившегося
+  узла нам неизвестен. Его можно взять из `uu.autopeering` самого узла.
+- **URI с паролем не публикуется вообще** — ни в `uu.autopeering`, ни здесь.
+  Пароль в URI обычно означает приватный хост; публиковать его адрес нельзя.
+  Для такого пира в `peers` остаются только `key` и `origin`.
+- `origin` — `explicit`, `multicast` или `autopeer`; если причина
+  неизвестна, поле отсутствует.
+- При `include_peers = false` (по умолчанию) поля `peers` в JSON нет.
+- `UuNodeInfo::from_node_info` разбирает только `autopeering`;
+  `peers` — диагностическое поле для внешних наблюдателей.
+
+```rust
+config.node_info.uu = UuNodeInfo {
+    enabled: true,
+    autopeering: vec!["tcp://example.com:17992".to_owned()],
+    include_peers: true,
+};
+```
 
 Фоновый autopeering включается, если `YggdrasilConfig::autopeer_interval`
 не `None` (по умолчанию — 30 секунд). Раз в интервал узел:

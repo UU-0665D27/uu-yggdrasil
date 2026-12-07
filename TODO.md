@@ -158,8 +158,12 @@ Go-версия этого раздела не знает и просто игн
 config.node_info.uu = UuNodeInfo {
     enabled: true,
     autopeering: vec!["tcp://host:1234".to_owned()],
+    include_peers: false,
 };
 ```
+
+`include_peers = true` добавляет в `uu` массив `peers` с текущими
+прямыми пирами (`key`, `address`, `origin`).
 
 Сделано:
 
@@ -175,6 +179,9 @@ config.node_info.uu = UuNodeInfo {
 - [x] Причина подключения: `PeerOrigin::{Explicit, Multicast, Autopeer}`,
       `PeerInfo::origin`, `Yggdrasil::peer_origin`/`peer_origins`.
       В CLI `control` команда `peers` печатает `<hex-ключ> <origin>`.
+- [x] Переключатель `UuNodeInfo::include_peers`: `uu.peers` перечисляет
+      прямых пиров с `key`, `uri` и `origin`. URI с паролем не публикуется
+      ни в `uu.autopeering`, ни в `uu.peers`; входящие линки остаются без `uri`.
 
 Дальше:
 
