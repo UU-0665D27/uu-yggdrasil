@@ -37,6 +37,45 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Autopeering и раздел `uu`
+//!
+//! В `yggdrasil-go` нет обмена адресами пиров: `getPeers` отдаёт только
+//! ключи. Поэтому в `node_info` добавлен необязательный раздел `uu`
+//! ([`UuNodeInfo`]), который Go-узлы просто игнорируют как неизвестное поле.
+//! Формат:
+//!
+//! ```json
+//! {
+//!   "uu": {
+//!     "autopeering": ["tcp://example.com:17992"],
+//!     "peers": [
+//!       {
+//!         "key": "2a038bfc…",
+//!         "uri": "tcp://peer.example.net:1514?key=2a038bfc…",
+//!         "origin": "explicit"
+//!       }
+//!     ]
+//!   }
+//! }
+//! ```
+//!
+//! * `autopeering` — адреса, которые узел предлагает другим для подключения.
+//!   Их читает фоновая задача autopeering, включаемая через
+//!   [`YggdrasilConfig::autopeer_interval`].
+//! * `peers` — снимок прямых пиров для диагностики и внешних наблюдателей;
+//!   включается [`UuNodeInfo::include_peers`]. Поле `uri` — реальный
+//!   транспортный URI, по которому **мы** подключились, а не overlay-IPv6.
+//!
+//! Причина каждого соединения ([`PeerOrigin`]) хранится только локально:
+//! она доступна через [`Yggdrasil::peer_origin`] и
+//! [`Yggdrasil::peer_origins`], печатается в CLI `control`, но никогда не
+//! передаётся в `node_info`.
+//!
+//! Приватность: URI с непустым `password=` не публикуются ни в
+//! `uu.autopeering`, ни в `uu.peers` — за паролем может стоять приватный
+//! хост. У входящих соединений `uri` отсутствует: listen-адрес удалённого
+//! узла нам неизвестен, его можно взять из `uu.autopeering` самого узла.
 
 use crate::address::{Address, addr_for_key, addr_get_key};
 use crate::config::MulticastInterfaceConfig;
@@ -157,22 +196,90 @@ impl Default for TunConfig {
     }
 }
 
-/// Наше расширение `node_info`: раздел `uu`.
+/// Наше расширение `node_info`: необязательный раздел `uu`.
 ///
-/// В отличие от произвольных полей [`NodeInfoConfig::fields`], этот раздел
-/// типизирован. Исходная Go-версия эти поля игнорирует.
+/// `yggdrasil-go` не знает этот раздел и сохраняет его как произвольное поле
+/// JSON, поэтому расширение не ломает совместимость по проводу. Раздел
+/// появляется в `node_info` только при [`enabled`](Self::enabled) = `true`.
+///
+/// # Формат
+///
+/// ```json
+/// {
+///   "uu": {
+///     "autopeering": ["tcp://example.com:17992"],
+///     "peers": [
+///       {
+///         "key": "2a038bfc…",
+///         "uri": "tcp://peer.example.net:1514?key=2a038bfc…",
+///         "origin": "explicit"
+///       }
+///     ]
+///   }
+/// }
+/// ```
+///
+/// * [`autopeering`](Self::autopeering) — адреса, по которым другие узлы
+///   могут подключиться к этому узлу.
+/// * `peers` — диагностический снимок прямых пиров; включается
+///   [`include_peers`](Self::include_peers). `uri` — транспортный URI, по
+///   которому мы подключились, а не overlay-IPv6.
+///
+/// # Приватность
+///
+/// Адреса и URI с непустым `password=` не публикуются вообще: пароль обычно
+/// означает приватный хост. В `uu.autopeering` они отфильтровываются при
+/// эмиссии `node_info`; в `uu.peers` для такого пира остаются только `key` и
+/// `origin`. Сам конфиг при этом не меняется.
+///
+/// # Пример
+///
+/// ```rust,no_run
+/// use uu_yggdrasil::{UuNodeInfo, YggdrasilConfig};
+///
+/// let mut config = YggdrasilConfig::default();
+/// config.node_info.uu = UuNodeInfo {
+///     enabled: true,
+///     autopeering: vec!["tcp://example.com:17992".to_owned()],
+///     include_peers: true,
+/// };
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UuNodeInfo {
-    /// Публиковать раздел `uu` в `node_info`. В JSON не сериализуется.
+    /// Публиковать раздел `uu` в `node_info`.
+    ///
+    /// В JSON не сериализуется и не влияет на приём чужого `uu`: для разбора
+    /// используйте [`UuNodeInfo::from_node_info`]. По умолчанию `false`,
+    /// поэтому обычный узел ведёт себя как `yggdrasil-go`.
     #[serde(skip)]
     pub enabled: bool,
-    /// Адреса подключения (`tcp://…`, `ws://…`, `quic://…`), по которым
-    /// другие узлы могут достучаться до этого узла.
+    /// URI, по которым другие узлы могут подключиться к этому узлу.
+    ///
+    /// Поддерживаются схемы `tcp://`, `ws://` и `wss://`; query может
+    /// содержать `key`, `priority`, `password` и `sni`. Обычно сюда кладут
+    /// адреса своих listener'ов ([`Yggdrasil::listen_uri`]).
+    ///
+    /// Входящий autopeering пробует не более восьми адресов из одного
+    /// `node_info` за цикл. Адреса с непустым `password=` в `node_info` не
+    /// попадают, но остаются в конфиге и используются локально.
     pub autopeering: Vec<String>,
-    /// Публиковать в `uu` массив `peers` с текущими прямыми пирами:
-    /// ключ, URI подключения и причина. URI с паролем не публикуется.
-    /// В JSON не сериализуется.
+    /// Публиковать в `uu` массив `peers` — снимок прямых пиров.
+    ///
+    /// Каждый элемент содержит:
+    ///
+    /// * `key` — hex-ключ пира;
+    /// * `uri` — URI, по которому **мы** подключились (если известен и не
+    ///   содержит пароль);
+    /// * `origin` — [`PeerOrigin`] (`explicit`, `multicast`, `autopeer`),
+    ///   если причина записана.
+    ///
+    /// В список попадают только прямые соединения, без транзитных узлов. Для
+    /// входящих соединений `uri` отсутствует: listen-адрес подключившегося
+    /// узла неизвестен. URI с непустым `password=` не публикуется.
+    ///
+    /// По умолчанию `false`. Поле диагностическое: autopeering читает только
+    /// [`autopeering`](Self::autopeering) и `peers` не использует.
     #[serde(skip)]
     pub include_peers: bool,
 }
@@ -180,7 +287,14 @@ pub struct UuNodeInfo {
 impl UuNodeInfo {
     /// Извлечь раздел `uu` из JSON `node_info` удалённого узла.
     ///
-    /// Отсутствующий или некорректный раздел даёт выключенное расширение.
+    /// Если раздел присутствует и корректно разбирается, возвращается
+    /// структура с [`enabled`](Self::enabled) = `true`. Отсутствующий,
+    /// некорректный или не-объектный раздел даёт [`Default`], то есть
+    /// выключенное расширение.
+    ///
+    /// Разбирается только [`autopeering`](Self::autopeering): `peers` —
+    /// диагностическое поле и здесь игнорируется. Неизвестные поля JSON
+    /// пропускаются, поэтому добавление новых полей не ломает старые версии.
     #[must_use]
     pub fn from_node_info(info: &Value) -> Self {
         let Some(value) = info.get("uu") else {
@@ -194,37 +308,132 @@ impl UuNodeInfo {
     }
 }
 
-/// Настройки `node_info`.
+/// Настройки `node_info`, которые узел отдаёт другим узлам.
+///
+/// `node_info` — JSON-объект, который узел возвращает на запрос
+/// `getNodeInfo`. Он совместим с `yggdrasil-go`, а сверху добавлены
+/// необязательные поля: диагностический `peers` и раздел [`uu`](Self::uu).
+///
+/// Пример сформированного объекта:
+///
+/// ```json
+/// {
+///   "buildname": "uu-yggdrasil",
+///   "buildversion": "0.1.0",
+///   "buildplatform": "linux",
+///   "buildarch": "x86_64",
+///   "peers": [{"key": "2a03…", "address": "200:d97c:…"}],
+///   "uu": {"autopeering": ["tcp://example.com:17992"]}
+/// }
+/// ```
+///
+/// Настройки не отправляются сами по себе: `node_info` собирается при каждом
+/// запросе в [`Yggdrasil::node_info`], поэтому изменения полей подхватываются
+/// без перезапуска.
+///
+/// [`fields`](Self::fields), [`privacy`](Self::privacy) и
+/// [`include_peers`](Self::include_peers) заполняются загрузчиком TOML/JSON
+/// (`node_info`, `node_info_privacy`, `node_info_include_peers`). Раздел
+/// [`uu`](Self::uu) настраивается только программно: в файлах конфигурации
+/// его нет.
 #[derive(Debug, Clone, Default)]
 pub struct NodeInfoConfig {
-    /// Пользовательские поля JSON.
+    /// Произвольные поля JSON верхнего уровня.
+    ///
+    /// Копируются в ответ как есть и перекрываются стандартными полями
+    /// (`buildname` и т.д.), если имена совпадают. Удобно для собственных
+    /// метаданных, которые не конфликтуют с Yggdrasil.
     pub fields: Map<String, Value>,
     /// Не добавлять `buildname`/`buildversion`/`buildplatform`/`buildarch`.
+    ///
+    /// Используйте, если не хотите раскрывать версию и платформу узла.
+    /// Поле [`fields`](Self::fields) и раздел [`uu`](Self::uu) при этом
+    /// публикуются как обычно.
     pub privacy: bool,
-    /// Добавлять в ответ `peers` — ключи и адреса текущих пиров.
+    /// Добавлять в ответ `peers` — ключи и overlay-адреса текущих пиров.
+    ///
+    /// Это поле верхнего уровня, совместимое с `yggdrasil-go`. В отличие от
+    /// [`UuNodeInfo::include_peers`], здесь нет причины подключения и
+    /// транспортного URI. Для диагностики предпочтительнее `uu.peers`:
+    /// он не раскрывает overlay-адреса, но показывает реальный путь.
     pub include_peers: bool,
-    /// Наше расширение `uu`.
+    /// Наше расширение `uu`: адреса для autopeering и снимок пиров.
+    ///
+    /// По умолчанию выключено ([`UuNodeInfo::enabled`] = `false`), поэтому
+    /// узел ведёт себя как обычный `yggdrasil-go`.
     pub uu: UuNodeInfo,
 }
 
 /// Конфигурация высокоуровневого узла.
+///
+/// Собирается через [`Default`] и поля, затем передаётся в
+/// [`Yggdrasil::new`]. Все поля публичные, поэтому можно либо менять их
+/// напрямую, либо использовать вспомогательные методы вроде
+/// [`with_tun`](Self::with_tun).
+///
+/// Минимальный узел без TUN, multicast и autopeering:
+///
+/// ```rust,no_run
+/// use uu_yggdrasil::YggdrasilConfig;
+///
+/// # async fn run() -> std::io::Result<()> {
+/// let mut config = YggdrasilConfig::default();
+/// config.multicast_interfaces.clear();
+/// config.autopeer_interval = None;
+/// let node = uu_yggdrasil::new(config).await?;
+/// # let _ = node;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`Default`] генерирует случайный ed25519-ключ, не создаёт TUN, не
+/// запускает multicast (пустой список интерфейсов) и включает autopeering
+/// с интервалом 30 секунд.
 pub struct YggdrasilConfig {
     /// Долговременный ed25519-ключ узла.
+    ///
+    /// Из него выводятся публичный ключ и overlay-IPv6-адрес. Для стабильного
+    /// адреса между запусками сохраните ключ и подставьте его сюда; иначе
+    /// [`Default`] каждый раз создаёт новый.
     pub private_key: SigningKey,
-    /// Параметры ironwood (таймауты, bloom и т.д.).
+    /// Параметры ironwood: таймауты, bloom-фильтры, буферы и т.п.
+    ///
+    /// Обычно достаточно [`Default`]. Меняйте осторожно: значения влияют на
+    /// совместимость и поведение маршрутизации.
     pub network: Config,
-    /// Создать системный TUN-интерфейс (независимо от in-app TCP/UDP).
+    /// Создать системный TUN-интерфейс.
+    ///
+    /// TUN нужен только приложениям, которые ходят по IPv6 через ОС. Всё
+    /// API [`Yggdrasil::tcp_connect_key`], [`Yggdrasil::tcp_listen`],
+    /// [`Yggdrasil::udp_bind`] работает без него. `None` (по умолчанию)
+    /// означает «TUN не создавать». Для создания интерфейса нужны
+    /// `root`/`CAP_NET_ADMIN`.
     pub tun: Option<TunConfig>,
-    /// Содержимое `node_info`.
+    /// Содержимое `node_info`, которое узел отдаёт другим.
+    ///
+    /// См. [`NodeInfoConfig`]. Здесь же включается расширение `uu`.
     pub node_info: NodeInfoConfig,
-    /// Multicast-обнаружение пиров. Пустой список выключает его.
+    /// Интерфейсы для multicast-обнаружения пиров в локальной сети.
+    ///
+    /// Пустой список (по умолчанию для библиотеки) выключает обнаружение.
+    /// Загрузчик конфига включает его, если секция не задана. Формат
+    /// интерфейсов и фильтры описаны в [`MulticastInterfaceConfig`].
     pub multicast_interfaces: Vec<MulticastInterfaceConfig>,
     /// Интервал фонового опроса `node_info` пиров для autopeering.
     ///
-    /// `None` выключает опрос. При `Some(interval)` раз в интервал
-    /// выбирается случайный подключённый пир, из его `uu.autopeering`
-    /// берутся адреса и к ним выполняется подключение, если соединения
-    /// с соответствующим узлом ещё нет.
+    /// `None` выключает autopeering. При `Some(interval)` раз в интервал
+    /// выбирается случайный **прямой** подключённый пир, у него
+    /// запрашивается `node_info` и из `uu.autopeering` берутся адреса.
+    /// К каждому адресу выполняется подключение, если соединения с этим
+    /// узлом ещё нет; на цикл пробуется не более восьми адресов.
+    ///
+    /// Autopeering — наше расширение: `yggdrasil-go` раздел `uu` не
+    /// публикует, поэтому от публичных Go-пиров новые адреса не приходят.
+    /// Для работы нужен хотя бы один узел, публикующий `uu.autopeering`,
+    /// например такой же `uu-yggdrasil`. Ошибки опроса и подключения не
+    /// фатальны и только логируются на уровне `debug`.
+    ///
+    /// [`Default`] выставляет 30 секунд. Для отключения задайте `None`.
     pub autopeer_interval: Option<Duration>,
 }
 
@@ -255,14 +464,33 @@ impl Default for YggdrasilConfig {
 }
 
 /// Причина, по которой установлено соединение с пиром.
+///
+/// Значение хранится только локально и никогда не уходит в `node_info`.
+/// Доступно через [`Yggdrasil::peer_origin`] и [`Yggdrasil::peer_origins`],
+/// печатается в CLI `control` рядом с ключом пира.
+///
+/// Сериализуется в нижнем регистре (`explicit`, `multicast`, `autopeer`),
+/// поэтому подходит и для собственных логов/метрик.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PeerOrigin {
-    /// Явно задан: конфиг, список пиров или ручная команда.
+    /// Явно задан: конфиг, список пиров, `peer_uri`/`peer_tcp` или
+    /// входящее соединение на обычном TCP/WS-listener'е пиров.
+    ///
+    /// Для входящих соединений мы не знаем, каким способом удалённый узел
+    /// нас нашёл, поэтому причина отражает только наш listener, а не его
+    /// стратегию. Входящие через multicast помечаются отдельно
+    /// ([`PeerOrigin::Multicast`]).
     Explicit,
-    /// Найден multicast-обнаружением.
+    /// Найден multicast-обнаружением в локальной сети.
+    ///
+    /// Ставится для исходящих соединений к узлам, найденным beacon-пакетами
+    /// на `ff02::114`, и для входящих после проверки `meta`-handshake.
     Multicast,
-    /// Найден через `uu.autopeering`.
+    /// Найден через `uu.autopeering` другого узла.
+    ///
+    /// Ставится только фоновой задачей autopeering
+    /// ([`YggdrasilConfig::autopeer_interval`]).
     Autopeer,
 }
 
@@ -285,12 +513,34 @@ impl std::fmt::Display for PeerOrigin {
 }
 
 /// Информация о подключённом пире.
+///
+/// Возвращается методами [`Yggdrasil::peer_uri`] и [`Yggdrasil::peer_tcp`]
+/// после успешного handshake. Содержит данные только что установленного
+/// соединения; для уже существующего пира используйте
+/// [`Yggdrasil::peer_origin`] и [`Yggdrasil::node_info_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerInfo {
+    /// Публичный ed25519-ключ пира, проверенный handshake'ом.
+    ///
+    /// Если URI содержал `key=`, ключ сверен с ним; иначе принят тот, что
+    /// прислал пир.
     pub key: PublicKey,
+    /// Транспортный адрес, к которому мы подключились.
+    ///
+    /// Это адрес TCP-соединения (для WS/WSS — адрес нижележащего сокета),
+    /// а не overlay-IPv6-адрес пира и не адрес его listener'а.
     pub address: SocketAddr,
+    /// Приоритет соединения `0..=255` из URI или `priority=`.
+    ///
+    /// Ноль означает «без приоритета». Значение передаётся в handshake и
+    /// используется ironwood для выбора линка.
     pub priority: u8,
     /// Почему мы подключились к этому пиру.
+    ///
+    /// [`PeerOrigin::Explicit`] для [`Yggdrasil::peer_uri`]/
+    /// [`Yggdrasil::peer_tcp`], [`PeerOrigin::Autopeer`] для фонового
+    /// autopeering'а. Остальные причины появляются только у соединений,
+    /// установленных не через эти методы.
     pub origin: PeerOrigin,
 }
 
@@ -360,11 +610,29 @@ impl Inner {
 }
 
 impl Yggdrasil {
-    /// Создать узел. Если `config.tun` задан, интерфейс создаётся сразу;
-    /// для этого нужны `root/CAP_NET_ADMIN`.
+    /// Создать узел.
+    ///
+    /// Последовательность инициализации:
+    ///
+    /// 1. Из [`YggdrasilConfig::private_key`] выводятся публичный ключ и
+    ///    overlay-адрес.
+    /// 2. Поднимается ядро ironwood с [`YggdrasilConfig::network`].
+    /// 3. Запускаются фоновые задачи: обслуживание router/pathfinder,
+    ///    разрешение адресов, приём proto-сообщений.
+    /// 4. Если задан [`YggdrasilConfig::tun`], создаётся системный
+    ///    интерфейс (нужны `root`/`CAP_NET_ADMIN`).
+    /// 5. Если [`YggdrasilConfig::multicast_interfaces`] не пуст,
+    ///    запускается multicast-обнаружение. Ошибка запуска не фатальна:
+    ///    пишется `warn`, узел продолжает работать.
+    /// 6. Если [`YggdrasilConfig::autopeer_interval`] задан, запускается
+    ///    фоновая задача autopeering.
+    ///
+    /// TUN, multicast и autopeering независимы: любой можно выключить,
+    /// остальные продолжат работать.
     ///
     /// # Errors
     /// Ошибка создания TUN, настройки адреса/маршрута или инициализации ядра.
+    /// При ошибке TUN уже запущенные задачи и ядро корректно останавливаются.
     #[allow(
         clippy::too_many_lines,
         clippy::unused_async,
@@ -503,19 +771,31 @@ impl Yggdrasil {
         Ok(Self { inner })
     }
 
-    /// Низкоуровневый узел (для собственных протоколов поверх IPv6).
+    /// Низкоуровневый узел ironwood.
+    ///
+    /// Нужен для собственных протоколов поверх IPv6: отправки пакетов,
+    /// работы с сессиями и path-lookup. Высокоуровневые методы этого типа
+    /// используют тот же `Arc<Ironwood>`, поэтому изменения видны обоим.
+    /// Не закрывайте возвращённый узел вручную, пока жив [`Yggdrasil`].
     #[must_use]
     pub fn node(&self) -> Arc<Ironwood> {
         Arc::clone(&self.inner.node)
     }
 
-    /// Локальный ed25519-ключ.
+    /// Локальный публичный ed25519-ключ.
+    ///
+    /// Именно он идентифицирует узел в сети; overlay-адрес выводится из него
+    /// через [`addr_for_key`].
     #[must_use]
     pub fn public_key(&self) -> PublicKey {
         self.inner.key
     }
 
     /// Локальный IPv6-адрес в yggdrasil-сети.
+    ///
+    /// Детерминированно выводится из [`Self::public_key`], поэтому одинаков
+    /// между запусками при том же ключе. Это адрес внутри overlay, а не
+    /// транспортный адрес listener'а.
     #[must_use]
     pub fn address(&self) -> Ipv6Addr {
         Ipv6Addr::from(self.inner.address)
@@ -523,8 +803,13 @@ impl Yggdrasil {
 
     /// Причина, по которой узел сейчас соединён с `key`.
     ///
-    /// `None`, если пир не подключён. Причина ставится при установке
-    /// соединения: явно, multicast-обнаружением или autopeering'ом.
+    /// `None`, если пир не подключён (даже если причина когда-то
+    /// записывалась) или если причина не сохранилась. Значение ставится при
+    /// установке соединения: [`PeerOrigin::Explicit`] для ручных подключений
+    /// и входящих, [`PeerOrigin::Multicast`] для обнаруженных в локальной
+    /// сети, [`PeerOrigin::Autopeer`] для найденных через `uu.autopeering`.
+    ///
+    /// Причина локальна и в `node_info` не передаётся.
     #[must_use]
     pub fn peer_origin(&self, key: PublicKey) -> Option<PeerOrigin> {
         if !self.inner.node.peer_keys().contains(&key) {
@@ -538,7 +823,12 @@ impl Yggdrasil {
             .copied()
     }
 
-    /// Причины подключения всех текущих пиров. Список отсортирован по ключу.
+    /// Причины подключения всех текущих пиров.
+    ///
+    /// Возвращаются только подключённые пиры, для которых причина известна.
+    /// Список отсортирован по ключу, поэтому пригоден для стабильного вывода
+    /// в CLI и логах. Снимок делается под коротким lock'ом; во время вызова
+    /// соединения могут меняться.
     #[must_use]
     pub fn peer_origins(&self) -> Vec<(PublicKey, PeerOrigin)> {
         let origins = self
@@ -554,24 +844,50 @@ impl Yggdrasil {
             .collect()
     }
 
-    /// Подключиться к пиру по URI.
+    /// Подключиться к пиру по URI и запомнить URI для `uu.peers`.
     ///
-    /// Поддерживаются `tcp://host:port`, `ws://host:port/path` и
-    /// `wss://host:port/path`. Query-параметры:
-    /// `key=<64 hex>`, `password=<...>`, `priority=<0..255>`, `sni=<name>`
-    /// (для WSS).
+    /// Поддерживаются схемы:
+    ///
+    /// * `tcp://host:port` — обычный TCP;
+    /// * `ws://host:port/path` — WebSocket без TLS;
+    /// * `wss://host:port/path` — WebSocket поверх TLS (проверка цепочки не
+    ///   выполняется, ключ сверяется handshake'ом).
+    ///
+    /// Query-параметры:
+    ///
+    /// * `key=<64 hex>` — ожидаемый публичный ключ. Если задан и не совпал с
+    ///   ключом из handshake, соединение отклоняется.
+    /// * `password=<...>` — пароль `meta`-handshake. Такой URI считается
+    ///   приватным и **не публикуется** в `uu.peers`/`uu.autopeering`.
+    /// * `priority=<0..255>` — приоритет линка, по умолчанию `0`.
+    /// * `sni=<name>` — имя для TLS (только `wss://`).
+    ///
+    /// `host` может быть именем DNS или литералом (IPv6 — в квадратных
+    /// скобках). Если задан `key`, соединение всё равно устанавливается по
+    /// адресу из URI, а не по ключу.
+    ///
+    /// После успешного handshake URI (без пароля) запоминается и попадает в
+    /// `uu.peers`, если включён [`UuNodeInfo::include_peers`]; см.
+    /// [`Yggdrasil::node_info`].
     ///
     /// # Errors
     /// Некорректный URI, неподдерживаемая схема, ошибка DNS/соединения,
-    /// TLS/WebSocket или handshake.
+    /// таймаут (10 секунд), TLS/WebSocket или handshake, несовпадение ключа.
     pub async fn peer_uri(&self, uri: &str) -> io::Result<PeerInfo> {
         self.inner.connect_uri(uri, PeerOrigin::Explicit).await
     }
 
-    /// Подключиться к TCP-пиру.
+    /// Подключиться к TCP-пиру по голому адресу, без URI.
+    ///
+    /// Пароль не используется, приоритет `0`, ожидаемый ключ не задан:
+    /// принимается ключ из handshake. Для `uu.peers` синтезируется URI
+    /// `tcp://ip:port?key=<hex>`; IPv6-литерал берётся в квадратные скобки.
+    ///
+    /// Если нужен пароль, приоритет, WebSocket или проверка ключа,
+    /// используйте [`Self::peer_uri`].
     ///
     /// # Errors
-    /// Ошибка TCP-соединения или handshake.
+    /// Ошибка TCP-соединения, таймаут (10 секунд) или handshake.
     pub async fn peer_tcp<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<PeerInfo> {
         self.inner
             .connect_peer(
@@ -586,13 +902,25 @@ impl Yggdrasil {
 
     /// Слушать входящие подключения пиров по URI.
     ///
-    /// Поддерживаются `tcp://host:port` и `ws://host:port` с query
-    /// `password=<...>` и `priority=<0..255>`. `wss://`-listener не
-    /// поддерживается (как и в yggdrasil-go): используйте `ws://` за
-    /// reverse proxy с TLS.
+    /// Поддерживаются:
+    ///
+    /// * `tcp://host:port` — TCP-listener;
+    /// * `ws://host:port/path` — WebSocket-listener;
+    ///
+    /// с query `password=<...>` и `priority=<0..255>`.
+    ///
+    /// `wss://`-listener **не поддерживается** (как и в `yggdrasil-go`):
+    /// TLS обычно терминирует reverse proxy, а не сам узел. Используйте
+    /// `ws://` за прокси с TLS.
+    ///
+    /// Порт `0` означает эфемерный порт; фактический адрес возвращается.
+    /// Входящие соединения получают [`PeerOrigin::Explicit`]. Их транспортный
+    /// URI в `uu.peers` не попадает: listen-адрес удалённого узла по
+    /// `meta`-handshake неизвестен.
     ///
     /// # Errors
-    /// Некорректный URI, неподдерживаемая схема или ошибка bind/listen.
+    /// Некорректный URI, неподдерживаемая схема (`wss://`), ошибка
+    /// DNS или bind/listen.
     pub async fn listen_uri(&self, uri: &str) -> io::Result<SocketAddr> {
         let parsed = PeerUri::parse(uri)?;
         let addr = resolve_first(&parsed.host, parsed.port).await?;
@@ -612,8 +940,12 @@ impl Yggdrasil {
         }
     }
 
-    /// Слушать входящие TCP-подключения пиров. Возвращает фактический
-    /// локальный адрес (удобно с портом `0`).
+    /// Слушать входящие TCP-подключения пиров без пароля.
+    ///
+    /// Возвращает фактический локальный адрес, что удобно при порте `0`.
+    /// Это listener для **пиров** (транспорт Yggdrasil), а не для
+    /// приложений: прикладные порты внутри overlay открываются через
+    /// [`Self::tcp_listen`].
     ///
     /// # Errors
     /// Ошибка bind/listen.
@@ -621,7 +953,11 @@ impl Yggdrasil {
         self.listen_tcp_options(addr, &[], 0).await
     }
 
-    /// Слушать входящие WebSocket-подключения пиров.
+    /// Слушать входящие WebSocket-подключения пиров без TLS и пароля.
+    ///
+    /// Возвращает фактический локальный адрес. Для TLS используйте
+    /// reverse proxy и [`Self::listen_uri`] с `ws://`, либо [`Self::listen_ws`]
+    /// за прокси. `wss://`-listener намеренно не поддерживается.
     ///
     /// # Errors
     /// Ошибка bind/listen.
@@ -895,14 +1231,32 @@ impl Yggdrasil {
         crate::quic::YggdrasilQuic::new(&self.inner)
     }
 
-    /// `node_info` этого узла. Если в конфиге включён `include_peers`,
-    /// поле `peers` заполняется текущими подключениями.
+    /// Собрать `node_info` этого узла.
+    ///
+    /// JSON генерируется на каждый вызов из [`NodeInfoConfig`], поэтому
+    /// отражает текущее состояние:
+    ///
+    /// * [`NodeInfoConfig::privacy`] убирает поля `build*`;
+    /// * [`NodeInfoConfig::include_peers`] добавляет верхнеуровневый `peers`
+    ///   с ключами и overlay-адресами;
+    /// * [`UuNodeInfo::include_peers`] добавляет `uu.peers` с ключом,
+    ///   транспортным URI (если известен и без пароля) и причиной;
+    /// * URI из `uu.autopeering` с непустым `password=` отфильтровываются.
+    ///
+    /// Тот же объект узел возвращает на запрос `getNodeInfo`.
     #[must_use]
     pub fn node_info(&self) -> Value {
         self.inner.node_info_json()
     }
 
-    /// Запросить `node_info` у другого узла.
+    /// Запросить `node_info` у другого узла по его публичному ключу.
+    ///
+    /// Запрос идёт через overlay (proto-сообщение), прямой линк не обязателен:
+    /// достаточно, чтобы ключ был достижим. Для собственного ключа сразу
+    /// возвращается локальный [`Self::node_info`].
+    ///
+    /// Запрос повторяется раз в секунду до общего таймаута, потому что
+    /// пакет может потеряться, пока сессия ещё не установлена.
     ///
     /// # Errors
     /// Таймаут (6 секунд), ошибка отправки или некорректный JSON.
@@ -951,6 +1305,11 @@ impl Yggdrasil {
     }
 
     /// Закрыть узел и остановить фоновые задачи.
+    ///
+    /// Отменяет [`CancellationToken`], останавливает multicast, закрывает
+    /// ironwood и прерывает все задачи, зарегистрированные через `push_task`.
+    /// Вызывается автоматически из [`Drop`], повторный вызов безопасен.
+    /// После закрытия API узла использовать нельзя.
     pub fn close(&self) {
         self.inner.shutdown.cancel();
         let multicast = self
@@ -982,6 +1341,12 @@ impl Drop for Yggdrasil {
 }
 
 impl Inner {
+    /// Разобрать URI, установить транспорт и handshake.
+    ///
+    /// После успеха URI (без пароля) сохраняется в `peer_uris` для
+    /// [`node_info_json`](Self::node_info_json). Если URI содержит пароль,
+    /// ранее сохранённый URI удаляется: за паролем может стоять приватный
+    /// хост, и старый публичный адрес больше не актуален.
     async fn connect_uri(&self, uri: &str, origin: PeerOrigin) -> io::Result<PeerInfo> {
         let parsed = PeerUri::parse(uri)?;
         let addr = resolve_first(&parsed.host, parsed.port).await?;
@@ -1050,6 +1415,11 @@ impl Inner {
         Ok(info)
     }
 
+    /// Подключиться по голому `SocketAddr` (без строки URI).
+    ///
+    /// Используется [`super::Yggdrasil::peer_tcp`] и multicast'ом. Для
+    /// публикации в `uu.peers` URI синтезируется как
+    /// `tcp://ip:port?key=<hex>`; при непустом пароле URI не сохраняется.
     async fn connect_peer(
         &self,
         addr: SocketAddr,
@@ -1073,6 +1443,14 @@ impl Inner {
         Ok(info)
     }
 
+    /// Выполнить `meta`-handshake поверх готового транспорта и запустить
+    /// session-loop.
+    ///
+    /// Проверяет `expected`, если он задан, записывает [`PeerOrigin`] и
+    /// дожидается регистрации пира в ironwood (до одной секунды), чтобы
+    /// вызывающий код сразу видел соединение в [`Yggdrasil::peer_origins`].
+    /// URI здесь не сохраняется: это делает вызывающая сторона, которая
+    /// знает исходную строку.
     async fn connect_stream<S>(
         &self,
         mut stream: S,
@@ -1213,8 +1591,22 @@ impl Inner {
         }
     }
 
-    /// Один цикл autopeering: случайный пир → его `uu.autopeering` →
-    /// подключение к ещё не установленным адресам.
+    /// Один цикл autopeering.
+    ///
+    /// Алгоритм:
+    ///
+    /// 1. Если прямых пиров нет — выйти.
+    /// 2. Выбрать случайного прямого пира (равномерно по `peer_keys`).
+    /// 3. Запросить у него `node_info` через [`Self::request_node_info`].
+    /// 4. Разобрать [`UuNodeInfo`]; без корректного `uu` выйти.
+    /// 5. Для первых восьми адресов `uu.autopeering` вызвать
+    ///    [`Self::autopeer_connect`].
+    ///
+    /// Опрашиваются только **прямые** пиры. Публичный Go-узел без `uu` не
+    /// может свести два узла друг с другом, но это и не нужно: расширение
+    /// работает только между узлами, которые его поддерживают. Ошибки
+    /// (таймаут `node_info`, неудачное подключение) не фатальны и пишутся в
+    /// `debug`.
     async fn autopeer_once(&self) {
         let peers = self.node.peer_keys();
         if peers.is_empty() {
@@ -1241,8 +1633,18 @@ impl Inner {
         }
     }
 
-    /// Подключиться к адресу из чужого `uu.autopeering`, если соединения
-    /// с этим узлом ещё нет.
+    /// Подключиться к адресу из чужого `uu.autopeering`.
+    ///
+    /// Дубликаты отсекаются двумя способами:
+    ///
+    /// * по `connected_uris` — если этот URI уже приводил к ключу, а ключ
+    ///   всё ещё подключён;
+    /// * по `key=` в URI — если ключ уже есть среди пиров, даже если URI
+    ///   новый.
+    ///
+    /// При успехе URI → ключ сохраняется в `connected_uris`, а
+    /// [`Self::connect_uri`] записывает URI в `peer_uris` для `uu.peers`.
+    /// Приоритет подключения — [`PeerOrigin::Autopeer`].
     async fn autopeer_connect(&self, uri: &str) {
         let known = self
             .connected_uris
@@ -1279,6 +1681,23 @@ impl Inner {
         }
     }
 
+    /// Собрать `node_info` из конфига и текущего состояния узла.
+    ///
+    /// Порядок важен для перекрытия полей:
+    ///
+    /// 1. Пользовательские [`NodeInfoConfig::fields`] копируются как есть.
+    /// 2. Если [`NodeInfoConfig::privacy`] выключен, добавляются `build*`;
+    ///    они перекрывают одноимённые пользовательские поля.
+    /// 3. Если [`UuNodeInfo::enabled`], собирается раздел `uu`. Из
+    ///    `autopeering` выкидываются URI с непустым `password=`, чтобы не
+    ///    публиковать адрес приватного хоста. При `include_peers` в `uu`
+    ///    добавляется снимок прямых пиров с `key`, `uri` (если известен) и
+    ///    `origin` (если причина записана).
+    /// 4. Если [`NodeInfoConfig::include_peers`], добавляется
+    ///    верхнеуровневый `peers` только с `key` и overlay-адресом.
+    ///
+    /// Верхнеуровневый `peers` и `uu.peers` независимы: первый совместим с
+    /// `yggdrasil-go`, второй — наше диагностическое расширение.
     fn node_info_json(&self) -> Value {
         let mut obj = self.node_info.fields.clone();
         if !self.node_info.privacy {
@@ -1880,14 +2299,22 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Транспорт, заданный схемой peer-URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerScheme {
+    /// `tcp://` — обычный TCP.
     Tcp,
+    /// `ws://` — WebSocket без TLS.
     Ws,
+    /// `wss://` — WebSocket поверх TLS (только для исходящих соединений).
     Wss,
 }
 
 impl PeerScheme {
+    /// Разобрать схему без учёта регистра.
+    ///
+    /// URI без схемы трактуется как `tcp://` вызывающей стороной, поэтому
+    /// сюда попадает уже выделенная схема.
     fn parse(scheme: &str) -> io::Result<Self> {
         match scheme.to_ascii_lowercase().as_str() {
             "tcp" => Ok(Self::Tcp),
@@ -1909,20 +2336,52 @@ impl PeerScheme {
     }
 }
 
+/// Разобранный peer-URI.
+///
+/// Поддерживаемый вид:
+///
+/// ```text
+/// [scheme://]host:port[/path][?key=<hex>][&password=<...>][&priority=N][&sni=name]
+/// ```
+///
+/// * схема по умолчанию — `tcp`;
+/// * `host` — DNS-имя или литерал; IPv6-литерал должен быть в `[...]`;
+/// * userinfo (`user@host`) отбрасывается;
+/// * неизвестные query-параметры игнорируются;
+/// * фрагмент (`#...`) отбрасывается.
+///
+/// Для WebSocket-подключения исходная query сохраняется в [`Self::query`] и
+/// передаётся в HTTP-запрос; [`Self::request_uri`] собирает её заново.
+/// [`Self::password`] в запрос не входит: пароль уходит только в
+/// `meta`-handshake.
 #[derive(Debug)]
 struct PeerUri {
+    /// Транспорт (`tcp`, `ws`, `wss`).
     scheme: PeerScheme,
+    /// Хост без квадратных скобок.
     host: String,
+    /// TCP-порт.
     port: u16,
+    /// Путь WebSocket (`/...`), для TCP обычно пустой.
     path: String,
+    /// Исходная query-строка без `?`, для WebSocket-запроса.
     query: String,
+    /// Ожидаемый ключ из `key=`.
     key: Option<PublicKey>,
+    /// Пароль из `password=` для `meta`-handshake (пустой — без пароля).
     password: Vec<u8>,
+    /// Приоритет линка из `priority=`, по умолчанию `0`.
     priority: u8,
+    /// SNI для `wss://` из `sni=`.
     sni: Option<String>,
 }
 
 impl PeerUri {
+    /// Разобрать URI в компоненты.
+    ///
+    /// # Errors
+    /// Пустой URI, неизвестная схема, отсутствующий/некорректный порт или
+    /// хост, битый `key`, `priority` вне `u8` или невалидный публичный ключ.
     fn parse(uri: &str) -> io::Result<Self> {
         let uri = uri.trim();
         if uri.is_empty() {
@@ -2007,7 +2466,17 @@ impl PeerUri {
         })
     }
 
-    /// URI для публикации в `uu.peers`: без пароля, с фактическим ключом.
+    /// URI для публикации в `uu.peers`.
+    ///
+    /// В отличие от исходной строки здесь:
+    ///
+    /// * нет `password` (вызывающая сторона и так не публикует такие URI);
+    /// * `key` заменён на фактический ключ из handshake;
+    /// * сохраняются `priority` (если не `0`) и `sni` (если задан);
+    /// * IPv6-хост оборачивается в квадратные скобки.
+    ///
+    /// Схема, хост, порт и путь остаются такими, какими были в URI
+    /// подключения, а не в URI listener'а пира.
     fn connection_uri(&self, key: PublicKey) -> String {
         use std::fmt::Write as _;
 
@@ -2031,6 +2500,11 @@ impl PeerUri {
         )
     }
 
+    /// URI для HTTP-запроса WebSocket.
+    ///
+    /// Пустой путь заменяется на `/`, исходная query сохраняется как есть
+    /// (включая `key`, `password`, `priority`). Используется только для
+    /// `ws://`/`wss://`; TCP эту строку не видит.
     fn request_uri(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
@@ -2055,7 +2529,12 @@ impl PeerUri {
     }
 }
 
-/// TCP-URI для пира, подключённого по голому адресу (без строки URI).
+/// Синтезировать `tcp://`-URI для пира, подключённого по голому адресу.
+///
+/// Используется [`Yggdrasil::peer_tcp`] и multicast'ом, где исходной строки
+/// URI нет. Формат: `tcp://ip:port?key=<hex>`, IPv6-литерал — в скобках.
+/// Пароль сюда не входит: такие подключения публикуются только при пустом
+/// пароле (решает вызывающая сторона).
 pub(crate) fn tcp_uri(addr: SocketAddr, key: PublicKey) -> String {
     let host = match addr.ip() {
         IpAddr::V4(ip) => ip.to_string(),
@@ -2065,6 +2544,11 @@ pub(crate) fn tcp_uri(addr: SocketAddr, key: PublicKey) -> String {
 }
 
 /// Есть ли в query URI непустой параметр `password`.
+///
+/// Используется при эмиссии `node_info`, чтобы не публиковать адреса
+/// приватных хостов. Пустой `password=` (например, `password=&key=...`)
+/// приватным не считается: пароля фактически нет. Фрагмент после `#`
+/// игнорируется.
 fn uri_has_password(uri: &str) -> bool {
     let Some((_, query)) = uri.split_once('?') else {
         return false;
