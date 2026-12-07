@@ -170,6 +170,10 @@ async fn execute_command(node: &Yggdrasil, line: &str) -> (String, bool) {
                 let mut reply = String::new();
                 for key in keys {
                     reply.push_str(&config::hex(key.as_bytes()));
+                    if let Some(origin) = node.peer_origin(key) {
+                        reply.push(' ');
+                        reply.push_str(origin.as_str());
+                    }
                     reply.push('\n');
                 }
                 (reply, false)
@@ -179,10 +183,11 @@ async fn execute_command(node: &Yggdrasil, line: &str) -> (String, bool) {
         Command::Peer(uri) => match node.peer_uri(uri).await {
             Ok(info) => (
                 format!(
-                    "connected: {} {} (priority {})\n",
+                    "connected: {} {} (priority {}, origin {})\n",
                     config::hex(info.key.as_bytes()),
                     info.address,
-                    info.priority
+                    info.priority,
+                    info.origin
                 ),
                 false,
             ),
@@ -291,7 +296,10 @@ mod tests {
         reader.get_mut().write_all(b"peers\n").await.unwrap();
         line.clear();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line.trim(), config::hex(b.public_key().as_bytes()));
+        assert_eq!(
+            line.trim(),
+            format!("{} explicit", config::hex(b.public_key().as_bytes()))
+        );
         task.abort();
         a.close();
         b.close();

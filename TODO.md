@@ -132,9 +132,55 @@ QUIC-адреса синтетические: IPv6-адрес выводится
 - [x] Rootless-сценарии в `misc/`:
       `run-twolink-test` и `run-schannel-netns`.
 - [x] Проверить сценарии через `unshare -Urnm`, без sudo.
+- [x] Rust-аналог twolink без netns/root: `tests/twolink.rs` — два узла,
+      два TCP-линка с разными `priority`, overlay TCP echo и nodeinfo.
+- [x] Rust-аналог s-channel без netns/root: `tests/schannel.rs` — шесть
+      узлов, две ветки с разными `priority`, одновременный трафик по обеим.
 - [x] Multicast-обнаружение пиров, совместимое с yggdrasil-go и
       Yggdrasil-ng: `ff02::114:9001`, версия `0.5`, TLS + `meta`-handshake.
       Включается секцией `[[multicast_interfaces]]`, пустой список выключает.
+
+---
+
+## 3. Автопиринг (наше расширение)
+
+Go-версия этого раздела не знает и просто игнорирует его в `node_info`.
+
+Формат на проводе:
+
+```json
+{"uu": {"autopeering": ["tcp://host:1234", "ws://host:443"]}}
+```
+
+Объект собирается в коде, в TOML-конфиге его нет:
+
+```rust
+config.node_info.uu = UuNodeInfo {
+    enabled: true,
+    autopeering: vec!["tcp://host:1234".to_owned()],
+};
+```
+
+Сделано:
+
+- [x] Типизированный `UuNodeInfo` с boolean-переключателем `enabled`.
+- [x] Эмиссия раздела `uu` в `node_info`, когда `enabled == true`.
+- [x] Разбор `uu.autopeering` из `node_info` пира
+      (`UuNodeInfo::from_node_info`).
+- [x] Тесты: сериализация, выключенный режим, разбор, передача между узлами.
+- [x] Фоновый случайный опрос: раз в `autopeer_interval` (по умолчанию 30 с)
+      выбирается случайный пир, у него запрашивается `node_info`, и адреса из
+      `uu.autopeering` подключаются, если соединения ещё нет.
+- [x] Дедупликация: `connected_uris` (URI → ключ) и проверка `peer_keys`.
+- [x] Причина подключения: `PeerOrigin::{Explicit, Multicast, Autopeer}`,
+      `PeerInfo::origin`, `Yggdrasil::peer_origin`/`peer_origins`.
+      В CLI `control` команда `peers` печатает `<hex-ключ> <origin>`.
+
+Дальше:
+
+- [ ] Backoff для неудачных попыток автоподключения.
+- [ ] Решить, скрывать ли адреса при `node_info_privacy`.
+- [ ] Ограничить размер списка и валидировать схемы URI.
 
 ---
 

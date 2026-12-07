@@ -50,6 +50,7 @@ use crate::ironwood::{
 };
 use crate::ws;
 use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -73,6 +74,8 @@ use tracing::{debug, trace};
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_INFO_TIMEOUT: Duration = Duration::from_secs(6);
+/// Сколько адресов из одного `uu.autopeering` пробовать за один опрос.
+const AUTOPEER_MAX_ADDRESSES: usize = 8;
 const MAX_NODE_INFO: usize = 16_384;
 const MAX_BUFFERED_PACKETS: usize = 64;
 const TUN_BUF_SIZE: usize = 65_575;
@@ -154,6 +157,39 @@ impl Default for TunConfig {
     }
 }
 
+/// Наше расширение `node_info`: раздел `uu`.
+///
+/// В отличие от произвольных полей [`NodeInfoConfig::fields`], этот раздел
+/// типизирован. Сейчас он содержит только адреса автопиринга; исходная
+/// Go-версия эти поля игнорирует.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UuNodeInfo {
+    /// Публиковать раздел `uu` в `node_info`. В JSON не сериализуется.
+    #[serde(skip)]
+    pub enabled: bool,
+    /// Адреса подключения (`tcp://…`, `ws://…`, `quic://…`), по которым
+    /// другие узлы могут достучаться до этого узла.
+    pub autopeering: Vec<String>,
+}
+
+impl UuNodeInfo {
+    /// Извлечь раздел `uu` из JSON `node_info` удалённого узла.
+    ///
+    /// Отсутствующий или некорректный раздел даёт выключенное расширение.
+    #[must_use]
+    pub fn from_node_info(info: &Value) -> Self {
+        let Some(value) = info.get("uu") else {
+            return Self::default();
+        };
+        let Ok(mut uu) = serde_json::from_value::<Self>(value.clone()) else {
+            return Self::default();
+        };
+        uu.enabled = true;
+        uu
+    }
+}
+
 /// Настройки `node_info`.
 #[derive(Debug, Clone, Default)]
 pub struct NodeInfoConfig {
@@ -163,6 +199,8 @@ pub struct NodeInfoConfig {
     pub privacy: bool,
     /// Добавлять в ответ `peers` — ключи и адреса текущих пиров.
     pub include_peers: bool,
+    /// Наше расширение `uu`.
+    pub uu: UuNodeInfo,
 }
 
 /// Конфигурация высокоуровневого узла.
@@ -177,6 +215,13 @@ pub struct YggdrasilConfig {
     pub node_info: NodeInfoConfig,
     /// Multicast-обнаружение пиров. Пустой список выключает его.
     pub multicast_interfaces: Vec<MulticastInterfaceConfig>,
+    /// Интервал фонового опроса `node_info` пиров для autopeering.
+    ///
+    /// `None` выключает опрос. При `Some(interval)` раз в интервал
+    /// выбирается случайный подключённый пир, из его `uu.autopeering`
+    /// берутся адреса и к ним выполняется подключение, если соединения
+    /// с соответствующим узлом ещё нет.
+    pub autopeer_interval: Option<Duration>,
 }
 
 impl YggdrasilConfig {
@@ -200,7 +245,38 @@ impl Default for YggdrasilConfig {
             // Библиотечный default не занимает порты и не шлёт multicast.
             // Загрузчик конфига включает обнаружение, если секции нет.
             multicast_interfaces: Vec::new(),
+            autopeer_interval: Some(Duration::from_secs(30)),
         }
+    }
+}
+
+/// Причина, по которой установлено соединение с пиром.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerOrigin {
+    /// Явно задан: конфиг, список пиров или ручная команда.
+    Explicit,
+    /// Найден multicast-обнаружением.
+    Multicast,
+    /// Найден через `uu.autopeering`.
+    Autopeer,
+}
+
+impl PeerOrigin {
+    /// Строковое имя причины для логов и CLI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Multicast => "multicast",
+            Self::Autopeer => "autopeer",
+        }
+    }
+}
+
+impl std::fmt::Display for PeerOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -210,6 +286,8 @@ pub struct PeerInfo {
     pub key: PublicKey,
     pub address: SocketAddr,
     pub priority: u8,
+    /// Почему мы подключились к этому пиру.
+    pub origin: PeerOrigin,
 }
 
 /// Высокоуровневый узел yggdrasil.
@@ -236,8 +314,13 @@ pub(crate) struct Inner {
     pending_packets: Mutex<HashMap<Address, Vec<Vec<u8>>>>,
     last_lookup: Mutex<HashMap<Address, Instant>>,
     lookup_notify: Notify,
-    pending_info: Mutex<HashMap<PublicKey, oneshot::Sender<Value>>>,
+    pending_info: Mutex<HashMap<PublicKey, Vec<oneshot::Sender<Value>>>>,
     pending_debug: PendingDebug,
+    /// URI → ключ узла, к которому уже подключились. Нужен autopeering'у,
+    /// чтобы не открывать второй линк туда, где соединение уже есть.
+    connected_uris: Mutex<HashMap<String, PublicKey>>,
+    /// Причина подключения для каждого известного пира.
+    peer_origins: Mutex<HashMap<PublicKey, PeerOrigin>>,
     multicast: Mutex<Option<crate::multicast::Multicast>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
@@ -312,6 +395,8 @@ impl Yggdrasil {
             lookup_notify: Notify::new(),
             pending_info: Mutex::new(HashMap::new()),
             pending_debug: Mutex::new(HashMap::new()),
+            connected_uris: Mutex::new(HashMap::new()),
+            peer_origins: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -393,6 +478,20 @@ impl Yggdrasil {
             }
         }
 
+        if let Some(interval) = config.autopeer_interval {
+            let task_inner = Arc::clone(&inner);
+            let shutdown = inner.shutdown.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        () = sleep(interval) => task_inner.autopeer_once().await,
+                    }
+                }
+            });
+            inner.push_task(task);
+        }
+
         Ok(Self { inner })
     }
 
@@ -414,6 +513,39 @@ impl Yggdrasil {
         Ipv6Addr::from(self.inner.address)
     }
 
+    /// Причина, по которой узел сейчас соединён с `key`.
+    ///
+    /// `None`, если пир не подключён. Причина ставится при установке
+    /// соединения: явно, multicast-обнаружением или autopeering'ом.
+    #[must_use]
+    pub fn peer_origin(&self, key: PublicKey) -> Option<PeerOrigin> {
+        if !self.inner.node.peer_keys().contains(&key) {
+            return None;
+        }
+        self.inner
+            .peer_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }
+
+    /// Причины подключения всех текущих пиров. Список отсортирован по ключу.
+    #[must_use]
+    pub fn peer_origins(&self) -> Vec<(PublicKey, PeerOrigin)> {
+        let origins = self
+            .inner
+            .peer_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .node
+            .peer_keys()
+            .into_iter()
+            .filter_map(|key| origins.get(&key).copied().map(|origin| (key, origin)))
+            .collect()
+    }
+
     /// Подключиться к пиру по URI.
     ///
     /// Поддерживаются `tcp://host:port`, `ws://host:port/path` и
@@ -425,58 +557,7 @@ impl Yggdrasil {
     /// Некорректный URI, неподдерживаемая схема, ошибка DNS/соединения,
     /// TLS/WebSocket или handshake.
     pub async fn peer_uri(&self, uri: &str) -> io::Result<PeerInfo> {
-        let parsed = PeerUri::parse(uri)?;
-        let addr = resolve_first(&parsed.host, parsed.port).await?;
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
-        stream.set_nodelay(true)?;
-
-        match parsed.scheme {
-            PeerScheme::Tcp => {
-                self.inner
-                    .connect_stream(stream, addr, parsed.key, &parsed.password, parsed.priority)
-                    .await
-            }
-            PeerScheme::Ws => {
-                let websocket = timeout(CONNECT_TIMEOUT, ws::client(stream, &parsed.request_uri()))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "ws handshake timed out")
-                    })??;
-                self.inner
-                    .connect_stream(
-                        websocket,
-                        addr,
-                        parsed.key,
-                        &parsed.password,
-                        parsed.priority,
-                    )
-                    .await
-            }
-            PeerScheme::Wss => {
-                let tls = timeout(
-                    CONNECT_TIMEOUT,
-                    ws::tls_connect(stream, parsed.sni.as_deref().unwrap_or(&parsed.host)),
-                )
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "wss TLS timed out"))??;
-                let websocket = timeout(CONNECT_TIMEOUT, ws::client(tls, &parsed.request_uri()))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "wss handshake timed out")
-                    })??;
-                self.inner
-                    .connect_stream(
-                        websocket,
-                        addr,
-                        parsed.key,
-                        &parsed.password,
-                        parsed.priority,
-                    )
-                    .await
-            }
-        }
+        self.inner.connect_uri(uri, PeerOrigin::Explicit).await
     }
 
     /// Подключиться к TCP-пиру.
@@ -485,7 +566,13 @@ impl Yggdrasil {
     /// Ошибка TCP-соединения или handshake.
     pub async fn peer_tcp<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<PeerInfo> {
         self.inner
-            .connect_peer(SocketAddr::new(ip.into(), port), None, &[], 0)
+            .connect_peer(
+                SocketAddr::new(ip.into(), port),
+                None,
+                &[],
+                0,
+                PeerOrigin::Explicit,
+            )
             .await
     }
 
@@ -565,6 +652,7 @@ impl Yggdrasil {
                     if meta.public_key == task_inner.key() {
                         return;
                     }
+                    task_inner.record_peer_origin(meta.public_key, PeerOrigin::Explicit);
                     let _ = spawn_conn(
                         Arc::clone(&task_inner.node),
                         meta.public_key,
@@ -614,6 +702,7 @@ impl Yggdrasil {
                     if meta.public_key == task_inner.key() {
                         return;
                     }
+                    task_inner.record_peer_origin(meta.public_key, PeerOrigin::Explicit);
                     let _ = spawn_conn(
                         Arc::clone(&task_inner.node),
                         meta.public_key,
@@ -694,11 +783,7 @@ impl Yggdrasil {
     ///
     /// # Errors
     /// Порт `0`, таймаут установки соединения или разрыв.
-    pub async fn tcp_connect_key(
-        &self,
-        key: PublicKey,
-        port: u16,
-    ) -> io::Result<YggTcpStream> {
+    pub async fn tcp_connect_key(&self, key: PublicKey, port: u16) -> io::Result<YggTcpStream> {
         if port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -777,11 +862,7 @@ impl Yggdrasil {
     ///
     /// # Errors
     /// Порт `0` или пользовательский стек остановлен.
-    pub async fn udp_connect_key(
-        &self,
-        key: PublicKey,
-        port: u16,
-    ) -> io::Result<YggUdpSocket> {
+    pub async fn udp_connect_key(&self, key: PublicKey, port: u16) -> io::Result<YggUdpSocket> {
         if port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -818,50 +899,7 @@ impl Yggdrasil {
     /// # Errors
     /// Таймаут (6 секунд), ошибка отправки или некорректный JSON.
     pub async fn node_info_for(&self, key: PublicKey) -> io::Result<Value> {
-        if key == self.inner.key {
-            return Ok(self.node_info());
-        }
-        let (tx, mut rx) = oneshot::channel();
-        self.inner
-            .pending_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, tx);
-        let deadline = Instant::now() + NODE_INFO_TIMEOUT;
-        loop {
-            if let Err(e) = self
-                .inner
-                .node
-                .send_proto(key, &[TYPE_NODE_INFO_REQUEST])
-                .await
-            {
-                self.inner
-                    .pending_info
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
-                return Err(io::Error::other(format!("send node_info request: {e}")));
-            }
-            let retry_at = (Instant::now() + Duration::from_secs(1)).min(deadline);
-            match timeout_at(retry_at, &mut rx).await {
-                Ok(Ok(value)) => return Ok(value),
-                Ok(Err(_)) => {
-                    return Err(io::Error::other("node_info response channel closed"));
-                }
-                Err(_) if Instant::now() >= deadline => {
-                    self.inner
-                        .pending_info
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&key);
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for node_info response",
-                    ));
-                }
-                Err(_) => {}
-            }
-        }
+        self.inner.request_node_info(key).await
     }
 
     /// Запросить у удалённого узла `getSelf` (`debug_remoteGetSelf`).
@@ -936,18 +974,80 @@ impl Drop for Yggdrasil {
 }
 
 impl Inner {
+    async fn connect_uri(&self, uri: &str, origin: PeerOrigin) -> io::Result<PeerInfo> {
+        let parsed = PeerUri::parse(uri)?;
+        let addr = resolve_first(&parsed.host, parsed.port).await?;
+        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
+        stream.set_nodelay(true)?;
+
+        match parsed.scheme {
+            PeerScheme::Tcp => {
+                self.connect_stream(
+                    stream,
+                    addr,
+                    parsed.key,
+                    &parsed.password,
+                    parsed.priority,
+                    origin,
+                )
+                .await
+            }
+            PeerScheme::Ws => {
+                let websocket = timeout(CONNECT_TIMEOUT, ws::client(stream, &parsed.request_uri()))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "ws handshake timed out")
+                    })??;
+                self.connect_stream(
+                    websocket,
+                    addr,
+                    parsed.key,
+                    &parsed.password,
+                    parsed.priority,
+                    origin,
+                )
+                .await
+            }
+            PeerScheme::Wss => {
+                let tls = timeout(
+                    CONNECT_TIMEOUT,
+                    ws::tls_connect(stream, parsed.sni.as_deref().unwrap_or(&parsed.host)),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "wss TLS timed out"))??;
+                let websocket = timeout(CONNECT_TIMEOUT, ws::client(tls, &parsed.request_uri()))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "wss handshake timed out")
+                    })??;
+                self.connect_stream(
+                    websocket,
+                    addr,
+                    parsed.key,
+                    &parsed.password,
+                    parsed.priority,
+                    origin,
+                )
+                .await
+            }
+        }
+    }
+
     async fn connect_peer(
         &self,
         addr: SocketAddr,
         expected: Option<PublicKey>,
         password: &[u8],
         priority: u8,
+        origin: PeerOrigin,
     ) -> io::Result<PeerInfo> {
         let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
         stream.set_nodelay(true)?;
-        self.connect_stream(stream, addr, expected, password, priority)
+        self.connect_stream(stream, addr, expected, password, priority, origin)
             .await
     }
 
@@ -958,6 +1058,7 @@ impl Inner {
         expected: Option<PublicKey>,
         password: &[u8],
         priority: u8,
+        origin: PeerOrigin,
     ) -> io::Result<PeerInfo>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -976,10 +1077,12 @@ impl Inner {
                 "peer public key does not match URI",
             ));
         }
+        self.record_peer_origin(meta.public_key, origin);
         let info = PeerInfo {
             key: meta.public_key,
             address: addr,
             priority,
+            origin,
         };
         let node = Arc::clone(&self.node);
         let key = meta.public_key;
@@ -1006,6 +1109,138 @@ impl Inner {
         tasks.push(task);
     }
 
+    /// Запомнить причину подключения к пиру.
+    pub(crate) fn record_peer_origin(&self, key: PublicKey, origin: PeerOrigin) {
+        self.peer_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, origin);
+    }
+
+    /// Запросить `node_info` у пира. Используется публичным API и
+    /// фоновой autopeering-задачей.
+    async fn request_node_info(&self, key: PublicKey) -> io::Result<Value> {
+        if key == self.key {
+            return Ok(self.node_info_json());
+        }
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let waiters = pending.entry(key).or_default();
+            waiters.retain(|waiter| !waiter.is_closed());
+            waiters.push(tx);
+            drop(pending);
+        }
+        let deadline = Instant::now() + NODE_INFO_TIMEOUT;
+        loop {
+            if let Err(e) = self.node.send_proto(key, &[TYPE_NODE_INFO_REQUEST]).await {
+                drop(rx);
+                self.prune_pending_info(key);
+                return Err(io::Error::other(format!("send node_info request: {e}")));
+            }
+            let retry_at = (Instant::now() + Duration::from_secs(1)).min(deadline);
+            match timeout_at(retry_at, &mut rx).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(_)) => {
+                    return Err(io::Error::other("node_info response channel closed"));
+                }
+                Err(_) if Instant::now() >= deadline => {
+                    drop(rx);
+                    self.prune_pending_info(key);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for node_info response",
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Убрать закрытые ожидания `node_info`; пустую запись удалить.
+    fn prune_pending_info(&self, key: PublicKey) {
+        let mut pending = self
+            .pending_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(waiters) = pending.get_mut(&key) else {
+            return;
+        };
+        waiters.retain(|waiter| !waiter.is_closed());
+        if waiters.is_empty() {
+            pending.remove(&key);
+        }
+    }
+
+    /// Один цикл autopeering: случайный пир → его `uu.autopeering` →
+    /// подключение к ещё не установленным адресам.
+    async fn autopeer_once(&self) {
+        let peers = self.node.peer_keys();
+        if peers.is_empty() {
+            return;
+        }
+        let peer = peers[random_index(peers.len())];
+        let info = match self.request_node_info(peer).await {
+            Ok(info) => info,
+            Err(error) => {
+                debug!(
+                    peer = %hex(peer.as_bytes()),
+                    %error,
+                    "autopeer: node_info request failed"
+                );
+                return;
+            }
+        };
+        let uu = UuNodeInfo::from_node_info(&info);
+        if !uu.enabled {
+            return;
+        }
+        for uri in uu.autopeering.into_iter().take(AUTOPEER_MAX_ADDRESSES) {
+            self.autopeer_connect(&uri).await;
+        }
+    }
+
+    /// Подключиться к адресу из чужого `uu.autopeering`, если соединения
+    /// с этим узлом ещё нет.
+    async fn autopeer_connect(&self, uri: &str) {
+        let known = self
+            .connected_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(uri)
+            .copied();
+        if let Some(key) = known
+            && self.node.peer_keys().contains(&key)
+        {
+            return;
+        }
+        if let Ok(parsed) = PeerUri::parse(uri)
+            && let Some(key) = parsed.key
+            && self.node.peer_keys().contains(&key)
+        {
+            return;
+        }
+        match self.connect_uri(uri, PeerOrigin::Autopeer).await {
+            Ok(info) => {
+                self.connected_uris
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(uri.to_owned(), info.key);
+                debug!(
+                    uri,
+                    key = %hex(info.key.as_bytes()),
+                    "autopeer: connected"
+                );
+            }
+            Err(error) => {
+                debug!(uri, %error, "autopeer: connection failed");
+            }
+        }
+    }
+
     fn node_info_json(&self) -> Value {
         let mut obj = self.node_info.fields.clone();
         if !self.node_info.privacy {
@@ -1013,6 +1248,11 @@ impl Inner {
             obj.insert("buildversion".to_owned(), json!(env!("CARGO_PKG_VERSION")));
             obj.insert("buildplatform".to_owned(), json!(std::env::consts::OS));
             obj.insert("buildarch".to_owned(), json!(std::env::consts::ARCH));
+        }
+        if self.node_info.uu.enabled
+            && let Ok(uu) = serde_json::to_value(&self.node_info.uu)
+        {
+            obj.insert("uu".to_owned(), uu);
         }
         if self.node_info.include_peers {
             let peers: Vec<Value> = self
@@ -1052,13 +1292,15 @@ impl Inner {
                 let Ok(value) = serde_json::from_slice::<Value>(&payload[2..]) else {
                     return;
                 };
-                let tx = self
+                let waiters = self
                     .pending_info
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&from);
-                if let Some(tx) = tx {
-                    let _ = tx.send(value);
+                if let Some(waiters) = waiters {
+                    for waiter in waiters {
+                        let _ = waiter.send(value.clone());
+                    }
                 }
             }
             TYPE_PROTO_DEBUG => {
@@ -1724,6 +1966,17 @@ async fn resolve_first(host: &str, port: u16) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host did not resolve"))
 }
 
+/// Случайный индекс в `0..len`. Вызывать только при `len > 0`.
+fn random_index(len: usize) -> usize {
+    let Ok(value) = getrandom::u64() else {
+        return 0;
+    };
+    let Ok(len) = u64::try_from(len) else {
+        return 0;
+    };
+    usize::try_from(value % len).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1791,6 +2044,7 @@ mod tests {
             fields: Map::new(),
             privacy: false,
             include_peers: true,
+            uu: UuNodeInfo::default(),
         };
         let inner = Inner {
             node: Ironwood::new(&config.private_key, Config::default()).unwrap(),
@@ -1805,6 +2059,8 @@ mod tests {
             lookup_notify: Notify::new(),
             pending_info: Mutex::new(HashMap::new()),
             pending_debug: Mutex::new(HashMap::new()),
+            connected_uris: Mutex::new(HashMap::new()),
+            peer_origins: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -1826,6 +2082,7 @@ mod tests {
                 fields: Map::new(),
                 privacy: true,
                 include_peers: false,
+                uu: UuNodeInfo::default(),
             },
             addr_to_key: Arc::new(RwLock::new(HashMap::new())),
             inproc: Mutex::new(None),
@@ -1834,6 +2091,8 @@ mod tests {
             lookup_notify: Notify::new(),
             pending_info: Mutex::new(HashMap::new()),
             pending_debug: Mutex::new(HashMap::new()),
+            connected_uris: Mutex::new(HashMap::new()),
+            peer_origins: Mutex::new(HashMap::new()),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -1841,6 +2100,73 @@ mod tests {
         let value = inner.node_info_json();
         assert!(value.get("buildname").is_none());
         assert!(value.get("peers").is_none());
+    }
+
+    fn inner_with_node_info(node_info: NodeInfoConfig) -> Inner {
+        let config = YggdrasilConfig::default();
+        Inner {
+            node: Ironwood::new(&config.private_key, Config::default()).unwrap(),
+            secret: config.private_key.clone(),
+            key: config.private_key.verifying_key(),
+            address: addr_for_key(config.private_key.verifying_key().as_bytes()),
+            node_info,
+            addr_to_key: Arc::new(RwLock::new(HashMap::new())),
+            inproc: Mutex::new(None),
+            pending_packets: Mutex::new(HashMap::new()),
+            last_lookup: Mutex::new(HashMap::new()),
+            lookup_notify: Notify::new(),
+            pending_info: Mutex::new(HashMap::new()),
+            pending_debug: Mutex::new(HashMap::new()),
+            connected_uris: Mutex::new(HashMap::new()),
+            peer_origins: Mutex::new(HashMap::new()),
+            multicast: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn node_info_emits_uu_autopeering() {
+        let inner = inner_with_node_info(NodeInfoConfig {
+            uu: UuNodeInfo {
+                enabled: true,
+                autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+            },
+            ..NodeInfoConfig::default()
+        });
+        let value = inner.node_info_json();
+        assert_eq!(
+            value.get("uu"),
+            Some(&json!({"autopeering": ["tcp://127.0.0.1:1234"]}))
+        );
+    }
+
+    #[test]
+    fn node_info_omits_uu_when_disabled() {
+        let inner = inner_with_node_info(NodeInfoConfig {
+            uu: UuNodeInfo {
+                enabled: false,
+                autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+            },
+            ..NodeInfoConfig::default()
+        });
+        assert!(inner.node_info_json().get("uu").is_none());
+    }
+
+    #[test]
+    fn uu_node_info_is_parsed_from_peer_json() {
+        let value = json!({"uu": {"autopeering": ["tcp://127.0.0.1:1234"]}});
+        let parsed = UuNodeInfo::from_node_info(&value);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.autopeering, vec!["tcp://127.0.0.1:1234"]);
+
+        let missing = UuNodeInfo::from_node_info(&json!({"buildname": "x"}));
+        assert!(!missing.enabled);
+        assert_eq!(missing.autopeering, Vec::<String>::new());
+
+        let invalid = UuNodeInfo::from_node_info(&json!({"uu": "not-an-object"}));
+        assert!(!invalid.enabled);
+        assert_eq!(invalid.autopeering, Vec::<String>::new());
     }
 }
 
@@ -1866,6 +2192,19 @@ mod live_tests {
             .unwrap();
         b.peer_tcp(addr.ip(), addr.port()).await.unwrap();
         (a, b)
+    }
+
+    async fn wait_for_peer(node: &Yggdrasil, key: PublicKey) {
+        for _ in 0..500 {
+            if node.node().peer_keys().contains(&key) {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            node.node().peer_keys().contains(&key),
+            "peer was not registered"
+        );
     }
 
     #[tokio::test]
@@ -1931,6 +2270,10 @@ mod live_tests {
         let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
         let mut b_config = YggdrasilConfig::default();
         b_config.node_info.include_peers = true;
+        b_config.node_info.uu = UuNodeInfo {
+            enabled: true,
+            autopeering: vec!["tcp://127.0.0.1:1234".to_owned()],
+        };
         let b = Yggdrasil::new(b_config).await.unwrap();
         let addr = b
             .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -1949,8 +2292,95 @@ mod live_tests {
             peers[0].get("key"),
             Some(&json!(hex(a.public_key().as_bytes())))
         );
+        let uu = UuNodeInfo::from_node_info(&info);
+        assert_eq!(uu.autopeering, vec!["tcp://127.0.0.1:1234"]);
         a.close();
         b.close();
+    }
+
+    #[tokio::test]
+    async fn explicit_connection_reports_origin() {
+        let (a, b) = connect_pair().await;
+        assert_eq!(a.peer_origin(b.public_key()), Some(PeerOrigin::Explicit));
+        assert_eq!(b.peer_origin(a.public_key()), Some(PeerOrigin::Explicit));
+        assert_eq!(
+            a.peer_origins(),
+            vec![(b.public_key(), PeerOrigin::Explicit)]
+        );
+
+        let c = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        assert_eq!(a.peer_origin(c.public_key()), None);
+
+        a.close();
+        b.close();
+        c.close();
+    }
+
+    #[tokio::test]
+    async fn autopeer_connects_to_address_from_peer_node_info() {
+        let c = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let c_addr = c
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let c_uri = format!("tcp://{c_addr}?key={}", hex(c.public_key().as_bytes()));
+
+        let mut b_config = YggdrasilConfig::default();
+        b_config.node_info.uu = UuNodeInfo {
+            enabled: true,
+            autopeering: vec![c_uri],
+        };
+        let b = Yggdrasil::new(b_config).await.unwrap();
+        let b_addr = b
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        a.peer_tcp(b_addr.ip(), b_addr.port()).await.unwrap();
+        assert!(!a.node().peer_keys().contains(&c.public_key()));
+
+        a.inner.autopeer_once().await;
+        assert!(a.node().peer_keys().contains(&c.public_key()));
+        assert_eq!(a.peer_origin(c.public_key()), Some(PeerOrigin::Autopeer));
+        assert_eq!(a.peer_origin(b.public_key()), Some(PeerOrigin::Explicit));
+        wait_for_peer(&c, a.public_key()).await;
+
+        // Повторный опрос не должен плодить второй линк на тот же узел.
+        let links = a.node().peer_count();
+        a.inner.autopeer_once().await;
+        assert_eq!(a.node().peer_count(), links);
+
+        a.close();
+        b.close();
+        c.close();
+    }
+
+    #[tokio::test]
+    async fn autopeer_ignores_peers_without_uu_section() {
+        let c = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let _c_addr = c
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        // B знает адрес C, но не публикует раздел `uu`.
+        let b = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let b_addr = b
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        a.peer_tcp(b_addr.ip(), b_addr.port()).await.unwrap();
+
+        a.inner.autopeer_once().await;
+        assert!(!a.node().peer_keys().contains(&c.public_key()));
+        assert_eq!(a.node().peer_count(), 1);
+
+        a.close();
+        b.close();
+        c.close();
     }
 
     #[tokio::test]

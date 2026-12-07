@@ -13,7 +13,7 @@ pub use config::MulticastInterfaceConfig;
 pub use inproc::{YggTcpListener, YggTcpStream, YggUdpSocket};
 pub use quic::{QuicConnection, QuicStream, YggdrasilQuic};
 pub use yggdrasil::{
-    NodeInfoConfig, PeerInfo, TunConfig, Yggdrasil, YggdrasilConfig, new,
+    NodeInfoConfig, PeerInfo, PeerOrigin, TunConfig, UuNodeInfo, Yggdrasil, YggdrasilConfig, new,
 };
 
 /// Инициализировать `tracing` для бинарников и примеров.

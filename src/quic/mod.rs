@@ -557,7 +557,8 @@ fn verify_peer(connection: &quinn::Connection, expected: PublicKey) -> bool {
     let Some(identity) = connection.peer_identity() else {
         return false;
     };
-    let Ok(identity) = identity.downcast::<quinn::rustls::crypto::VerifiedIdentity<'static>>() else {
+    let Ok(identity) = identity.downcast::<quinn::rustls::crypto::VerifiedIdentity<'static>>()
+    else {
         return false;
     };
     let quinn::rustls::crypto::Identity::X509(certificates) = identity.identity else {

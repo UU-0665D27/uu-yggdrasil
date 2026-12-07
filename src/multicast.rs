@@ -46,7 +46,7 @@ use crate::{
         link::{LINK_VERSION_MAJOR, LINK_VERSION_MINOR},
         public_key_from_bytes, spawn_conn,
     },
-    yggdrasil::Inner,
+    yggdrasil::{Inner, PeerOrigin},
 };
 
 const MULTICAST_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x0114);
@@ -904,6 +904,7 @@ async fn start_tls_listener(
                     %peer,
                     "multicast: inbound TLS peer connected"
                 );
+                inner.record_peer_origin(meta.public_key, PeerOrigin::Multicast);
                 let _ = spawn_conn(
                     Arc::clone(inner.node()),
                     meta.public_key,
@@ -950,6 +951,7 @@ async fn connect_tls(
             "multicast peer key does not match beacon",
         ));
     }
+    inner.record_peer_origin(expected, PeerOrigin::Multicast);
     let node = Arc::clone(inner.node());
     tokio::spawn(async move {
         let _ = spawn_conn(node, expected, Box::new(stream), priority).await;
