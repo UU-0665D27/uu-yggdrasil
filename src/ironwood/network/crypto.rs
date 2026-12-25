@@ -97,6 +97,9 @@ impl Crypto {
     /// в Go (там тоже проверяется каноничность и отсутствие малой подгруппы).
     #[must_use]
     pub fn verify(&self, message: &[u8], sig: &Signature) -> bool {
+        if !is_public_key_valid(self.public_key.as_bytes()) {
+            return false;
+        }
         self.public_key.verify_strict(message, sig).is_ok()
     }
 }
@@ -106,8 +109,16 @@ impl Crypto {
 // поэтому методы добавлять нельзя (orphan rule) — делаем free functions.
 
 /// `func (key *publicKey) verify(message, sig) bool`.
+///
+/// Ключи малого порядка и неканонические отвергаются до проверки:
+/// подписи для них можно подделать без секретного ключа, что позволило бы
+/// подменить relayed tree announce или handshake. Проверка здесь покрывает
+/// все места, где используется Ed25519, без изменения wire-формата.
 #[must_use]
 pub fn public_key_verify(key: &PublicKey, message: &[u8], sig: &Signature) -> bool {
+    if !is_public_key_valid(key.as_bytes()) {
+        return false;
+    }
     key.verify_strict(message, sig).is_ok()
 }
 

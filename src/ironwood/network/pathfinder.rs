@@ -479,30 +479,36 @@ impl Pathfinder {
         _from_key: crate::ironwood::network::crypto::PublicKey,
         notify: &PathNotify,
     ) {
-        // Forward, если мы не target.
-        let mut wm = notify.watermark;
-        let next = router.lookup(&notify.path, Some(&mut wm));
-        if let Some(p) = next {
-            let mut fwd = notify.clone();
-            fwd.watermark = wm;
-            p.send_path_notify(&fwd);
-            return;
-        }
+        let self_key = *router.crypto().public_key();
 
-        if notify.dest != *router.crypto().public_key() {
+        // Пересылаем только чужие notify: из-за устаревших координат lookup
+        // мог бы отправить собственный notify обратно в сеть.
+        if notify.dest != self_key {
+            let mut wm = notify.watermark;
+            if let Some(p) = router.lookup(&notify.path, Some(&mut wm)) {
+                let mut fwd = notify.clone();
+                fwd.watermark = wm;
+                p.send_path_notify(&fwd);
+            }
             return;
         }
 
         let source = notify.source;
+        if !notify.check() {
+            return;
+        }
 
         // Уже есть запись?
         if let Some(existing) = self.paths.get(&source) {
             if notify.info.seq <= existing.seq {
                 return;
             }
-            let mut probe = notify.info.clone();
-            probe.path.clone_from(&existing.path);
-            if probe.equal(&notify.info) {
+            if !existing.broken && existing.path == notify.info.path {
+                // Рабочий путь не сброшен, но seq нужно запомнить, иначе
+                // запоздавший старый notify позже заменит его.
+                if let Some(info) = self.paths.get_mut(&source) {
+                    info.seq = notify.info.seq;
+                }
                 return;
             }
         } else {
@@ -510,9 +516,6 @@ impl Pathfinder {
             if !self.rumors.contains_key(&xform) {
                 return;
             }
-        }
-        if !notify.check() {
-            return;
         }
 
         // Обновить или создать запись.
@@ -562,16 +565,15 @@ impl Pathfinder {
     }
 
     fn handle_broken_inner(&mut self, router: &mut Router, broken: &PathBroken) {
-        let mut wm = broken.watermark;
-        let next = router.lookup(&broken.path, Some(&mut wm));
-        if let Some(p) = next {
-            let mut fwd = broken.clone();
-            fwd.watermark = wm;
-            p.send_path_broken(&fwd);
-            return;
-        }
-
+        // Чужие broken пересылаем только по lookup. Свои обрабатываем
+        // локально даже при устаревших координатах в пакете.
         if broken.source != *router.crypto().public_key() {
+            let mut wm = broken.watermark;
+            if let Some(p) = router.lookup(&broken.path, Some(&mut wm)) {
+                let mut fwd = broken.clone();
+                fwd.watermark = wm;
+                p.send_path_broken(&fwd);
+            }
             return;
         }
         if let Some(info) = self.paths.get_mut(&broken.dest) {
@@ -793,5 +795,174 @@ mod wire_tests {
         for cut in 0..out.len() {
             assert!(PathBroken::decode(&out[..cut]).is_err(), "cut={cut}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ironwood::network::{
+        peer::OutFrame,
+        router::{RouterInfo, RouterSigReq, RouterSigRes},
+        wire::PeerPort,
+    };
+    use std::sync::Arc;
+
+    struct StubPeer {
+        key: PublicKey,
+    }
+
+    impl PeerHandle for StubPeer {
+        fn key(&self) -> PublicKey {
+            self.key
+        }
+
+        fn port(&self) -> PeerPort {
+            1
+        }
+
+        fn prio(&self) -> u8 {
+            0
+        }
+
+        fn order(&self) -> u64 {
+            0
+        }
+
+        fn send(&self, _frame: OutFrame) {}
+    }
+
+    fn stale_router_with_peer() -> (Router, PublicKey) {
+        let mut nodes: Vec<(SigningKey, PublicKey)> = (1u8..=3)
+            .map(|seed| {
+                let sk = SigningKey::from_bytes(&[seed; 32]);
+                let pk = sk.verifying_key();
+                (sk, pk)
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+        let root = nodes[0].1;
+        let parent = nodes[1].1;
+        let (self_sk, self_key) = nodes.pop().expect("self key");
+        let mut router = Router::new(
+            Arc::new(Crypto::from_signing_key(self_sk)),
+            Config::default(),
+        );
+        let info = |parent: PublicKey, port: PeerPort| RouterInfo {
+            parent,
+            res: RouterSigRes {
+                req: RouterSigReq { seq: 1, nonce: 0 },
+                port,
+                psig: Signature::from_bytes(&[0u8; 64]),
+            },
+            sig: Signature::from_bytes(&[0u8; 64]),
+        };
+        router.infos.insert(root, info(root, 0));
+        router.infos.insert(parent, info(root, 1));
+        router.infos.insert(self_key, info(parent, 2));
+
+        let peer = Arc::new(StubPeer { key: root });
+        let handle: Arc<dyn PeerHandle> = peer;
+        router.add_peer(&handle);
+        (router, self_key)
+    }
+
+    fn notify(
+        source_sk: &SigningKey,
+        dest: PublicKey,
+        seq: u64,
+        info_path: Vec<PeerPort>,
+    ) -> PathNotify {
+        let mut info = PathNotifyInfo {
+            seq,
+            path: info_path,
+            sig: Signature::from_bytes(&[0u8; 64]),
+        };
+        info.sign(source_sk);
+        PathNotify {
+            path: vec![9],
+            watermark: u64::MAX,
+            source: source_sk.verifying_key(),
+            dest,
+            info,
+        }
+    }
+
+    #[test]
+    fn notify_for_us_with_stale_coords_is_accepted() {
+        let (mut router, self_key) = stale_router_with_peer();
+        let crypto = Arc::clone(router.crypto());
+        let mut pf = Pathfinder::new(&crypto);
+        let source_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let source = source_sk.verifying_key();
+        let xform = router.x_key(source.as_bytes());
+        pf.rumors.insert(
+            xform,
+            PathRumor {
+                traffic: None,
+                send_time: Instant::now(),
+                last_seen: Instant::now(),
+            },
+        );
+        let notify = notify(&source_sk, self_key, 5, vec![3]);
+        pf.handle_notify_inner(&mut router, source, &notify);
+        assert!(pf.has_path(&source));
+    }
+
+    #[test]
+    fn unchanged_notify_still_advances_seq() {
+        let (mut router, self_key) = stale_router_with_peer();
+        let crypto = Arc::clone(router.crypto());
+        let mut pf = Pathfinder::new(&crypto);
+        let source_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let source = source_sk.verifying_key();
+        let now = Instant::now();
+        pf.paths.insert(
+            source,
+            PathInfo {
+                path: vec![1],
+                seq: 5,
+                req_time: now,
+                last_seen: now,
+                broken: false,
+            },
+        );
+
+        let newer = notify(&source_sk, self_key, 7, vec![1]);
+        pf.handle_notify_inner(&mut router, source, &newer);
+        assert_eq!(pf.paths[&source].seq, 7);
+        assert_eq!(pf.paths[&source].path, vec![1]);
+
+        let delayed = notify(&source_sk, self_key, 6, vec![2]);
+        pf.handle_notify_inner(&mut router, source, &delayed);
+        assert_eq!(pf.paths[&source].seq, 7);
+        assert_eq!(pf.paths[&source].path, vec![1]);
+    }
+
+    #[test]
+    fn broken_for_us_with_stale_coords_is_accepted() {
+        let (mut router, self_key) = stale_router_with_peer();
+        let crypto = Arc::clone(router.crypto());
+        let mut pf = Pathfinder::new(&crypto);
+        let dest = SigningKey::from_bytes(&[8u8; 32]).verifying_key();
+        let now = Instant::now();
+        pf.paths.insert(
+            dest,
+            PathInfo {
+                path: vec![1],
+                seq: 1,
+                req_time: now,
+                last_seen: now,
+                broken: false,
+            },
+        );
+        let broken = PathBroken {
+            path: vec![9],
+            watermark: u64::MAX,
+            source: self_key,
+            dest,
+        };
+        pf.handle_broken_inner(&mut router, &broken);
+        assert!(pf.paths[&dest].broken);
     }
 }

@@ -1,5 +1,6 @@
 use crate::ironwood::{
     errors::Error,
+    network::crypto::public_key_verify,
     types::{
         addr::KeyAddr,
         packetconn::{PacketConn, PacketConnBase, ReadWrite},
@@ -68,7 +69,9 @@ impl<P: PacketConn + ?Sized> SignedPacketConn<P> {
         let sig_arr: &[u8; SIG_LEN] = sig_bytes.try_into().ok()?;
         let signature = Signature::from_bytes(sig_arr);
 
-        from_key.verify_strict(&to_verify, &signature).ok()?;
+        if !public_key_verify(from_key, &to_verify, &signature) {
+            return None;
+        }
         Some(msg.len())
     }
 }

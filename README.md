@@ -1,8 +1,9 @@
 # uu-yggdrasil
 
 Rust-порт ядра Yggdrasil/Ironwood, совместимый по wire-протоколу с
-`yggdrasil-go` 0.5.15 (коммит `c26760b`), `ironwood` `0712ecc` и
-wire protocol 0.5.
+`yggdrasil-go` 0.5.16 (коммит `acedffb`), `Arceliar/ironwood` `92de31e0` и
+wire protocol 0.5. Дополнительно учтены применимые исправления `ygg-rs`
+до `0325a5f` (`v0.3.3`).
 
 Узел можно использовать как библиотеку: TCP/UDP-приложения работают
 внутри yggdrasil-оверлея без TUN и без root. TUN остаётся отдельной
@@ -21,6 +22,42 @@ wire protocol 0.5.
 - TUN — независимая опция (`YggdrasilConfig::tun`).
 - Чистый Rust: TLS через `rustls-pure`, без системного OpenSSL и без
   C/CMake-тулчейна.
+
+## Синхронизация с upstream
+
+Текущая база совместимости:
+
+- `yggdrasil-go` `0.5.16` (`acedffb`, диапазон `c26760b..acedffb`);
+- `Arceliar/ironwood` `92de31e0fe098c4f99f5569795200e9850d55c64` (включая
+  PR #54–#58: выбор родителя/ancestry, tree distance и port 0, отказ
+  low-order/неканонических ключей, приоритеты нескольких линков, устаревшие
+  координаты, смена порта родителя, порядок path-notify);
+- применимые исправления `ygg-rs` до `0325a5f` (`v0.3.3`).
+
+Из `yggdrasil-go` 0.5.16 перенесены проверка длины pinned `key=`
+(`a4dcd44`), регистрация пира только после handshake (`20272a9`), отмена и
+освобождение QUIC/WS listener'ов (`381f507`), порядок правил multicast
+(`e396fa8`), отмена multicast listener'ов при остановке (`7bdeef4`),
+остановка TUN-задач при закрытии канала/устройства (`1b276f9`), а также
+исправления гонок и утечек ссылок/эфемерных контекстов (`2875a88`,
+`cdc123b`, `a69e21a`, `6137d5b`, `d987034`, `c3a16d8`).
+
+Из `ygg-rs` учтены: таймауты TLS/WebSocket handshake на dial и accept
+(`d9255d1`), QUIC handshake/open timeout и отмена при shutdown (`e8a0109`),
+`?sni=` для `wss://` (`ddbaecf`), порядок multicast-правил, остановка
+listener'ов и handshake-таймауты, строгий `allowed_public_keys` и
+предупреждение о misplaced-опциях (`7cd3016`), routing-исправления
+(`7b6781c`), отказ low-order ключей (`ff374e3`), локальный `getNodeInfo`
+для собственного ключа (`a7b3c3a`).
+
+Не переносились как Go/`ygg-rs`-специфичные: карта `_links` с типом
+ссылки, `kick`/backoff, `findSuitableIP` с Android source-binding,
+JSON admin-сокет с лимитом 1 MiB/таймаутом 10 с, пул TUN-буферов и Linux
+`setupFD`/`CreateUnmonitoredTUNFromFD`, а также лимит QUIC
+`max_concurrent_bidi_streams(1)` — этот порт намеренно поддерживает
+несколько stream'ов в одном QUIC-соединении. Для QUIC применены таймауты
+handshake, открытия потока и ожидания первого входящего потока, проверка
+ключа и отмена при shutdown; `?sni=` к `connect(&PublicKey)` неприменим.
 
 ## Подключение
 
@@ -202,6 +239,66 @@ async fn main() -> Result<(), Box<dyn Error>> {
 cargo run -- -g yggdrasil.toml
 ```
 
+Среди прочего генератор пишет настройки автопиринга и снимка пиров:
+
+```toml
+autopeer_interval = 30  # секунды; 0 выключает фоновый autopeering
+
+[node_info.uu]
+autopeering = []
+enabled = true
+include_peers = false
+```
+
+- `[node_info.uu]` — наше расширение `node_info`. Секция включает его;
+  `enabled = false` выключает эмиссию раздела, не убирая настройки.
+- `autopeering` — адреса, которые узел предлагает другим для подключения
+  (например, `["tcp://example.com:17992"]`).
+- `include_peers = true` — публиковать в `uu.peers` снимок прямых пиров.
+- `autopeer_interval` в корне — как часто опрашивать чужие
+  `uu.autopeering`; `0` выключает задачу.
+
+Глобальные опции `allowed_public_keys` и `node_info_privacy` должны
+находиться в корне TOML/JSON, **не** внутри `[node_info]`:
+
+```toml
+node_info_privacy = false
+allowed_public_keys = ["<64 hex-символа>", "..."]
+```
+
+- `allowed_public_keys` (Go-алиас `AllowedPublicKeys`) ограничивает только
+  входящие подключения на обычных TCP/WS-listener'ах: пустой список
+  разрешает всех, непустой пропускает только перечисленные ключи.
+  Исходящие подключения и multicast-пиры не фильтруются (аналог
+  `ListenLocal` в `yggdrasil-go`). Некорректный hex, длина не 32 байта и
+  weak/low-order ключ — фатальная ошибка загрузки/запуска, а не молчаливый
+  пропуск.
+- `node_info_privacy = true` убирает из `node_info` поля `build*`.
+- Если одна из этих опций оказалась внутри `[node_info]`, узел пишет
+  предупреждение: как глобальная опция она не действует и остаётся видимой
+  другим узлам в `node_info`. Старые шаблоны конфига ошибочно печатали их
+  ниже заголовка `[node_info]`.
+
+Правила `[[multicast_interfaces]]` применяются по порядку: первое
+совпадение glob-шаблона `filter` с именем интерфейса выигрывает. Правило с
+`beacon = false` и `listen = false` исключает интерфейс и не даёт
+примениться более общему правилу ниже, например:
+
+```toml
+[[multicast_interfaces]]
+filter = "docker*"
+beacon = false
+listen = false
+
+[[multicast_interfaces]]
+filter = "*"
+beacon = true
+listen = true
+```
+
+При остановке multicast его listener'ы отменяются и закрываются; TLS и
+`meta`-handshake ограничены таймаутами.
+
 Запустить демон (TUN создаётся только если включён в конфиге; для in-app
 сети он не нужен):
 
@@ -247,7 +344,15 @@ tun = false
 }
 ```
 
-Включается программно:
+Включается в TOML-конфиге:
+
+```toml
+[node_info.uu]
+autopeering = ["tcp://example.com:17992", "ws://example.com:443"]
+include_peers = false
+```
+
+или программно:
 
 ```rust
 let mut config = YggdrasilConfig::default();
@@ -258,6 +363,8 @@ config.node_info.uu = UuNodeInfo {
 };
 ```
 
+- В TOML наличие секции `[node_info.uu]` включает расширение; явный
+  `enabled = false` оставляет настройки, но не публикует раздел.
 - `enabled` управляет только эмиссией раздела и в JSON не попадает.
 - `UuNodeInfo::from_node_info` разбирает раздел из `node_info` пира.
 - `yggdrasil-go` раздел `uu` не знает и просто сохраняет/игнорирует как
@@ -265,6 +372,9 @@ config.node_info.uu = UuNodeInfo {
 - Адреса, в query которых есть непустой `password=`, **не публикуются**:
   пароль обычно означает приватный хост, и палить его адрес нельзя.
   Фильтр применяется при эмиссии `node_info`, в конфиге адрес остаётся.
+- Правило приватности общее для `uu.autopeering` и `uu.peers`: URI с
+  непустым `password=` никогда не публикуется наружу (пустой `password=` не
+  считается паролем). Исходные значения в конфиге сохраняются как заданы.
 
 ### `uu.peers`
 
@@ -289,11 +399,15 @@ config.node_info.uu = UuNodeInfo {
 - `peers` — только прямые линки (как `peer_keys`), без транзитных узлов.
 - `uri` — URI, по которому **мы** подключились к пиру, без пароля.
   Публикуется не IPv6-адрес в overlay, а реальный транспортный адрес.
+- Для `peer_uri` это исходный URI без пароля; для `peer_tcp` и multicast
+  URI синтезируется как `tcp://ip:port?key=<hex>` (IPv6-литерал — в
+  квадратных скобках).
 - Для входящих соединений `uri` отсутствует: listen-адрес подключившегося
   узла нам неизвестен. Его можно взять из `uu.autopeering` самого узла.
-- **URI с паролем не публикуется вообще** — ни в `uu.autopeering`, ни здесь.
-  Пароль в URI обычно означает приватный хост; публиковать его адрес нельзя.
-  Для такого пира в `peers` остаются только `key` и `origin`.
+- **URI с непустым `password=` не публикуется вообще** — ни в
+  `uu.autopeering`, ни здесь. Пароль в URI обычно означает приватный хост;
+  публиковать его адрес нельзя. В конфиге исходный URI сохраняется, а для
+  такого пира в `peers` остаются только `key` и `origin`.
 - `origin` — `explicit`, `multicast` или `autopeer`; если причина
   неизвестна, поле отсутствует.
 - При `include_peers = false` (по умолчанию) поля `peers` в JSON нет.
@@ -379,10 +493,20 @@ cargo clippy --all-targets --all-features -- -D warnings
 ## Заметки
 
 - Wire-совместимость важнее локальных упрощений: правки в `src/ironwood/`
-  должны сохранять совместимость с upstream-коммитами из `src/cli.rs`.
+  должны сохранять совместимость с upstream-коммитами из `src/cli.rs`
+  (`yggdrasil-go` `0.5.16`/`acedffb`, `ironwood` `92de31e0`, baseline
+  `ygg-rs` `0.3.3`/`0325a5f`, wire 0.5).
 - В проекте намеренно две версии rustls: stable 0.23 для multicast/WS и
-  git 0.24-dev для QUIC. Не объединять.
+  git 0.24-dev для QUIC. Объединять нельзя; провайдер stable —
+  `rustls-pure`, TLS 1.3 only, без webpki/root store.
 - TLS-подлинность строится на самоподписанном ed25519-сертификате:
   CN — hex-ключ узла, ключ сверяется с ключом источника пакетов.
+- TCP/WS/WSS-соединение, WebSocket и TLS-handshake, а также `meta`-handshake
+  ограничены таймаутами (10 с); QUIC handshake и ожидание первого потока —
+  5 с. При `close()` accept-циклы, QUIC-соединения и TUN-задачи отменяются,
+  сокеты закрываются, а метаданные завершившихся сессий удаляются без гонки
+  с переподключением (поколение сессии).
+- Правило приватности: URI с непустым `password=` никогда не публикуется в
+  `uu.autopeering` или `uu.peers`; в конфиге исходные значения сохраняются.
 - `RUST_LOG` управляет `tracing`; фактический уровень по умолчанию в коде —
   `trace`.

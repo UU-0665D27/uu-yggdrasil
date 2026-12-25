@@ -43,16 +43,21 @@ impl GenConfArgs {
 }
 
 /// Версия upstream-реализации, с которой сверяется протокол.
-pub const UPSTREAM_YGGDRASIL_GO_VERSION: &str = "0.5.15";
+pub const UPSTREAM_YGGDRASIL_GO_VERSION: &str = "0.5.16";
 /// Коммит `yggdrasil-go`, на который ориентирован этот код.
-pub const UPSTREAM_YGGDRASIL_GO_COMMIT: &str = "c26760b";
+pub const UPSTREAM_YGGDRASIL_GO_COMMIT: &str = "acedffb";
 /// Коммит `ironwood`, на который ориентирован этот код.
-pub const UPSTREAM_IRONWOOD_COMMIT: &str = "0712ecc";
+pub const UPSTREAM_IRONWOOD_COMMIT: &str = "92de31e0";
+/// Версия `ygg-rs`, применимые исправления которой учтены.
+pub const UPSTREAM_YGG_RS_VERSION: &str = "0.3.3";
+/// Коммит `ygg-rs`, до которого учтены применимые исправления.
+pub const UPSTREAM_YGG_RS_COMMIT: &str = "0325a5f";
 
 const COMPATIBILITY_HELP: &str = "\
 Upstream compatibility:
-  yggdrasil-go 0.5.15 (c26760b)
-  ironwood 0712ecc
+  yggdrasil-go 0.5.16 (acedffb)
+  ironwood 92de31e0
+  ygg-rs baseline 0.3.3 (0325a5f)
   wire protocol 0.5";
 
 /// Главный CLI.

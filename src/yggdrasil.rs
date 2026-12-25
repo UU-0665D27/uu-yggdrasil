@@ -81,7 +81,10 @@ use crate::address::{Address, addr_for_key, addr_get_key};
 use crate::config::MulticastInterfaceConfig;
 use crate::inproc::{Engine, YggTcpListener, YggTcpStream, YggUdpSocket};
 use crate::ironwood::{
-    network::{Config, Ironwood, PublicKey, handshake_async, public_key_from_bytes, spawn_conn},
+    network::{
+        Config, Ironwood, PublicKey, handshake_async, is_public_key_valid,
+        public_key_from_bytes, spawn_conn,
+    },
     types::{
         addr::KeyAddr,
         packetconn::{PacketConn as _, PacketConnBase},
@@ -92,12 +95,15 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     process::Command,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -232,7 +238,18 @@ impl Default for TunConfig {
 /// эмиссии `node_info`; в `uu.peers` для такого пира остаются только `key` и
 /// `origin`. Сам конфиг при этом не меняется.
 ///
-/// # Пример
+/// # Настройка
+///
+/// В TOML используется секция `[node_info.uu]`; само её наличие включает
+/// расширение (`enabled = true`, если не задано иное):
+///
+/// ```toml
+/// [node_info.uu]
+/// autopeering = ["tcp://example.com:17992"]
+/// include_peers = true
+/// ```
+///
+/// То же самое в коде:
 ///
 /// ```rust,no_run
 /// use uu_yggdrasil::{UuNodeInfo, YggdrasilConfig};
@@ -250,8 +267,10 @@ pub struct UuNodeInfo {
     /// Публиковать раздел `uu` в `node_info`.
     ///
     /// В JSON не сериализуется и не влияет на приём чужого `uu`: для разбора
-    /// используйте [`UuNodeInfo::from_node_info`]. По умолчанию `false`,
-    /// поэтому обычный узел ведёт себя как `yggdrasil-go`.
+    /// используйте [`UuNodeInfo::from_node_info`]. В коде по умолчанию
+    /// `false`, поэтому обычный узел ведёт себя как `yggdrasil-go`. В TOML
+    /// секция `[node_info.uu]` включает расширение, если `enabled` не задан
+    /// явно.
     #[serde(skip)]
     pub enabled: bool,
     /// URI, по которым другие узлы могут подключиться к этому узлу.
@@ -331,11 +350,21 @@ impl UuNodeInfo {
 /// запросе в [`Yggdrasil::node_info`], поэтому изменения полей подхватываются
 /// без перезапуска.
 ///
-/// [`fields`](Self::fields), [`privacy`](Self::privacy) и
-/// [`include_peers`](Self::include_peers) заполняются загрузчиком TOML/JSON
-/// (`node_info`, `node_info_privacy`, `node_info_include_peers`). Раздел
-/// [`uu`](Self::uu) настраивается только программно: в файлах конфигурации
-/// его нет.
+/// Загрузчик TOML/JSON понимает секцию `[node_info]` в двух видах:
+///
+/// * Go-подобном, где все ключи — произвольные поля `node_info`;
+/// * структурированном, где отдельно разбираются `fields`, `privacy`,
+///   `include_peers` и `uu`.
+///
+/// Соответствие полей конфига:
+///
+/// | Файл | Поле |
+/// |------|------|
+/// | `node_info` | [`fields`](Self::fields) |
+/// | `node_info_privacy` | [`privacy`](Self::privacy) |
+/// | `node_info_include_peers` | [`include_peers`](Self::include_peers) |
+/// | `[node_info.uu]` | [`uu`](Self::uu) |
+/// | `autopeer_interval` (корень) | [`YggdrasilConfig::autopeer_interval`] |
 #[derive(Debug, Clone, Default)]
 pub struct NodeInfoConfig {
     /// Произвольные поля JSON верхнего уровня.
@@ -413,6 +442,15 @@ pub struct YggdrasilConfig {
     ///
     /// См. [`NodeInfoConfig`]. Здесь же включается расширение `uu`.
     pub node_info: NodeInfoConfig,
+    /// Публичные ключи, которым разрешены входящие подключения пиров.
+    ///
+    /// Пустой список разрешает всех. Непустой список ограничивает только
+    /// входящие соединения на обычных TCP/WS-listener'ах; исходящие
+    /// подключения и multicast-обнаружение (аналог `ListenLocal` в
+    /// `yggdrasil-go`) не ограничиваются. В конфиге это
+    /// `allowed_public_keys = ["<64 hex>", ...]`; некорректный hex, длина
+    /// или слабый ключ считаются ошибкой загрузки/запуска.
+    pub allowed_public_keys: Vec<PublicKey>,
     /// Интерфейсы для multicast-обнаружения пиров в локальной сети.
     ///
     /// Пустой список (по умолчанию для библиотеки) выключает обнаружение.
@@ -434,6 +472,7 @@ pub struct YggdrasilConfig {
     /// фатальны и только логируются на уровне `debug`.
     ///
     /// [`Default`] выставляет 30 секунд. Для отключения задайте `None`.
+    /// В TOML это `autopeer_interval = <секунды>`; `0` соответствует `None`.
     pub autopeer_interval: Option<Duration>,
 }
 
@@ -459,6 +498,7 @@ impl Default for YggdrasilConfig {
             // Загрузчик конфига включает обнаружение, если секции нет.
             multicast_interfaces: Vec::new(),
             autopeer_interval: Some(Duration::from_secs(30)),
+            allowed_public_keys: Vec::new(),
         }
     }
 }
@@ -578,6 +618,12 @@ pub(crate) struct Inner {
     /// URI, по которому мы подключились к пиру (без пароля). Для входящих
     /// соединений остаётся пустым: их listen-адрес нам неизвестен.
     peer_uris: Mutex<HashMap<PublicKey, String>>,
+    /// Ограничение входящих пиров; `None` — разрешены все.
+    allowed_public_keys: Option<HashSet<PublicKey>>,
+    /// Поколение последней запущенной сессии для каждого ключа. Нужно, чтобы
+    /// завершение старой сессии не удаляло метаданные нового подключения.
+    session_generations: Mutex<HashMap<PublicKey, u64>>,
+    next_session_generation: AtomicU64,
     multicast: Mutex<Option<crate::multicast::Multicast>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
@@ -641,6 +687,25 @@ impl Yggdrasil {
     pub async fn new(mut config: YggdrasilConfig) -> io::Result<Self> {
         let key = config.private_key.verifying_key();
         let address = addr_for_key(key.as_bytes());
+        if !is_public_key_valid(key.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "own public key is a low-order or non-canonical point",
+            ));
+        }
+        let allowed_public_keys = if config.allowed_public_keys.is_empty() {
+            None
+        } else {
+            for allowed in &config.allowed_public_keys {
+                if !is_public_key_valid(allowed.as_bytes()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "allowed_public_keys contains a low-order or non-canonical key",
+                    ));
+                }
+            }
+            Some(config.allowed_public_keys.iter().copied().collect())
+        };
 
         let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<PublicKey>();
         let old_notify = Arc::clone(&config.network.path_notify);
@@ -673,6 +738,9 @@ impl Yggdrasil {
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
             peer_uris: Mutex::new(HashMap::new()),
+            allowed_public_keys,
+            session_generations: Mutex::new(HashMap::new()),
+            next_session_generation: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -761,7 +829,7 @@ impl Yggdrasil {
                 loop {
                     tokio::select! {
                         () = shutdown.cancelled() => break,
-                        () = sleep(interval) => task_inner.autopeer_once().await,
+                        () = sleep(interval) => Inner::autopeer_once(&task_inner).await,
                     }
                 }
             });
@@ -874,7 +942,7 @@ impl Yggdrasil {
     /// Некорректный URI, неподдерживаемая схема, ошибка DNS/соединения,
     /// таймаут (10 секунд), TLS/WebSocket или handshake, несовпадение ключа.
     pub async fn peer_uri(&self, uri: &str) -> io::Result<PeerInfo> {
-        self.inner.connect_uri(uri, PeerOrigin::Explicit).await
+        Inner::connect_uri(&self.inner, uri, PeerOrigin::Explicit).await
     }
 
     /// Подключиться к TCP-пиру по голому адресу, без URI.
@@ -889,15 +957,15 @@ impl Yggdrasil {
     /// # Errors
     /// Ошибка TCP-соединения, таймаут (10 секунд) или handshake.
     pub async fn peer_tcp<I: Into<IpAddr>>(&self, ip: I, port: u16) -> io::Result<PeerInfo> {
-        self.inner
-            .connect_peer(
-                SocketAddr::new(ip.into(), port),
-                None,
-                &[],
-                0,
-                PeerOrigin::Explicit,
-            )
-            .await
+        Inner::connect_peer(
+            &self.inner,
+            SocketAddr::new(ip.into(), port),
+            None,
+            &[],
+            0,
+            PeerOrigin::Explicit,
+        )
+        .await
     }
 
     /// Слушать входящие подключения пиров по URI.
@@ -977,33 +1045,58 @@ impl Yggdrasil {
         let password = password.to_vec();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _peer)) = listener.accept().await else {
-                    break;
+                let accepted = tokio::select! {
+                    () = inner.shutdown_token().cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let (mut stream, _peer) = match accepted {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if inner.shutdown_token().is_cancelled() {
+                            break;
+                        }
+                        debug!(%error, "yggdrasil: TCP listener accept error");
+                        tokio::select! {
+                            () = inner.shutdown_token().cancelled() => break,
+                            () = sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
                 };
                 let task_inner = Arc::clone(&inner);
-                let secret = task_inner.secret.clone();
+                let secret = task_inner.secret().clone();
                 let password = password.clone();
                 tokio::spawn(async move {
                     let _ = stream.set_nodelay(true);
-                    let Ok(Ok(meta)) = timeout(
+                    let handshake = timeout(
                         CONNECT_TIMEOUT,
                         handshake_async(&mut stream, &secret, &password, priority),
-                    )
-                    .await
-                    else {
+                    );
+                    let result = tokio::select! {
+                        () = task_inner.shutdown_token().cancelled() => return,
+                        result = handshake => result,
+                    };
+                    let Ok(Ok(meta)) = result else {
                         return;
                     };
                     if meta.public_key == task_inner.key() {
                         return;
                     }
-                    task_inner.record_peer_origin(meta.public_key, PeerOrigin::Explicit);
-                    let _ = spawn_conn(
-                        Arc::clone(&task_inner.node),
+                    if !task_inner.key_allowed(meta.public_key) {
+                        debug!(
+                            peer = %hex(meta.public_key.as_bytes()),
+                            "yggdrasil: incoming peer rejected by allowed_public_keys"
+                        );
+                        return;
+                    }
+                    let generation =
+                        task_inner.begin_peer_session(meta.public_key, PeerOrigin::Explicit);
+                    Inner::spawn_peer_session(
+                        &task_inner,
                         meta.public_key,
-                        Box::new(stream),
+                        stream,
                         priority,
-                    )
-                    .await;
+                        generation,
+                    );
                 });
             }
         });
@@ -1023,37 +1116,65 @@ impl Yggdrasil {
         let password = password.to_vec();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    break;
+                let accepted = tokio::select! {
+                    () = inner.shutdown_token().cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let (stream, _peer) = match accepted {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if inner.shutdown_token().is_cancelled() {
+                            break;
+                        }
+                        debug!(%error, "yggdrasil: WS listener accept error");
+                        tokio::select! {
+                            () = inner.shutdown_token().cancelled() => break,
+                            () = sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
                 };
                 let task_inner = Arc::clone(&inner);
-                let secret = task_inner.secret.clone();
+                let secret = task_inner.secret().clone();
                 let password = password.clone();
                 tokio::spawn(async move {
                     let _ = stream.set_nodelay(true);
-                    let Ok(Ok(mut websocket)) = timeout(CONNECT_TIMEOUT, ws::server(stream)).await
-                    else {
+                    let websocket = tokio::select! {
+                        () = task_inner.shutdown_token().cancelled() => return,
+                        result = timeout(CONNECT_TIMEOUT, ws::server(stream)) => result,
+                    };
+                    let Ok(Ok(mut websocket)) = websocket else {
                         return;
                     };
-                    let Ok(Ok(meta)) = timeout(
+                    let handshake = timeout(
                         CONNECT_TIMEOUT,
                         handshake_async(&mut websocket, &secret, &password, priority),
-                    )
-                    .await
-                    else {
+                    );
+                    let result = tokio::select! {
+                        () = task_inner.shutdown_token().cancelled() => return,
+                        result = handshake => result,
+                    };
+                    let Ok(Ok(meta)) = result else {
                         return;
                     };
                     if meta.public_key == task_inner.key() {
                         return;
                     }
-                    task_inner.record_peer_origin(meta.public_key, PeerOrigin::Explicit);
-                    let _ = spawn_conn(
-                        Arc::clone(&task_inner.node),
+                    if !task_inner.key_allowed(meta.public_key) {
+                        debug!(
+                            peer = %hex(meta.public_key.as_bytes()),
+                            "yggdrasil: incoming WS peer rejected by allowed_public_keys"
+                        );
+                        return;
+                    }
+                    let generation =
+                        task_inner.begin_peer_session(meta.public_key, PeerOrigin::Explicit);
+                    Inner::spawn_peer_session(
+                        &task_inner,
                         meta.public_key,
-                        Box::new(websocket),
+                        websocket,
                         priority,
-                    )
-                    .await;
+                        generation,
+                    );
                 });
             }
         });
@@ -1340,14 +1461,52 @@ impl Drop for Yggdrasil {
     }
 }
 
+/// Откуда взять транспортный URI для `uu.peers` после успешного
+/// исходящего handshake.
+///
+/// Входящие соединения (`None`) URI не записывают: listen-адрес удалённого
+/// узла по `meta`-handshake неизвестен.
+enum SessionUri<'a> {
+    /// Исходный URI из `peer_uri`/autopeering (с query и путём).
+    Parsed(&'a PeerUri),
+    /// Голый TCP-адрес из `peer_tcp` или multicast: URI синтезируется как
+    /// `tcp://ip:port?key=<hex>`.
+    Tcp(SocketAddr),
+}
+
+/// Что сделать с URI сессии после handshake.
+pub(crate) enum SessionUriAction {
+    /// Не менять (входящее соединение).
+    Keep,
+    /// Записать опубликованный URI.
+    Set(String),
+    /// Удалить старый URI: переподключение с паролем приватно.
+    Clear,
+}
+
+/// Параметры установки исходящей сессии для [`Inner::connect_stream`].
+struct ConnectSession<'a> {
+    addr: SocketAddr,
+    expected: Option<PublicKey>,
+    password: &'a [u8],
+    priority: u8,
+    origin: PeerOrigin,
+    uri: Option<SessionUri<'a>>,
+}
+
 impl Inner {
     /// Разобрать URI, установить транспорт и handshake.
     ///
-    /// После успеха URI (без пароля) сохраняется в `peer_uris` для
-    /// [`node_info_json`](Self::node_info_json). Если URI содержит пароль,
-    /// ранее сохранённый URI удаляется: за паролем может стоять приватный
-    /// хост, и старый публичный адрес больше не актуален.
-    async fn connect_uri(&self, uri: &str, origin: PeerOrigin) -> io::Result<PeerInfo> {
+    /// URI (без пароля) записывается в `peer_uris` только пока жива сессия,
+    /// начатая с тем же поколением; при её завершении метаданные удаляются.
+    /// Если URI содержит непустой пароль, ранее сохранённый URI удаляется:
+    /// за паролем может стоять приватный хост, и старый публичный адрес
+    /// больше не актуален.
+    async fn connect_uri(
+        inner: &Arc<Self>,
+        uri: &str,
+        origin: PeerOrigin,
+    ) -> io::Result<PeerInfo> {
         let parsed = PeerUri::parse(uri)?;
         let addr = resolve_first(&parsed.host, parsed.port).await?;
         let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -1355,17 +1514,21 @@ impl Inner {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
         stream.set_nodelay(true)?;
 
-        let info = match parsed.scheme {
+        match parsed.scheme {
             PeerScheme::Tcp => {
-                self.connect_stream(
+                Self::connect_stream(
+                    inner,
                     stream,
-                    addr,
-                    parsed.key,
-                    &parsed.password,
-                    parsed.priority,
-                    origin,
+                    ConnectSession {
+                        addr,
+                        expected: parsed.key,
+                        password: &parsed.password,
+                        priority: parsed.priority,
+                        origin,
+                        uri: Some(SessionUri::Parsed(&parsed)),
+                    },
                 )
-                .await?
+                .await
             }
             PeerScheme::Ws => {
                 let websocket = timeout(CONNECT_TIMEOUT, ws::client(stream, &parsed.request_uri()))
@@ -1373,15 +1536,19 @@ impl Inner {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "ws handshake timed out")
                     })??;
-                self.connect_stream(
+                Self::connect_stream(
+                    inner,
                     websocket,
-                    addr,
-                    parsed.key,
-                    &parsed.password,
-                    parsed.priority,
-                    origin,
+                    ConnectSession {
+                        addr,
+                        expected: parsed.key,
+                        password: &parsed.password,
+                        priority: parsed.priority,
+                        origin,
+                        uri: Some(SessionUri::Parsed(&parsed)),
+                    },
                 )
-                .await?
+                .await
             }
             PeerScheme::Wss => {
                 let tls = timeout(
@@ -1395,24 +1562,21 @@ impl Inner {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "wss handshake timed out")
                     })??;
-                self.connect_stream(
+                Self::connect_stream(
+                    inner,
                     websocket,
-                    addr,
-                    parsed.key,
-                    &parsed.password,
-                    parsed.priority,
-                    origin,
+                    ConnectSession {
+                        addr,
+                        expected: parsed.key,
+                        password: &parsed.password,
+                        priority: parsed.priority,
+                        origin,
+                        uri: Some(SessionUri::Parsed(&parsed)),
+                    },
                 )
-                .await?
+                .await
             }
-        };
-        // URI с паролем не публикуем: за ним может стоять приватный хост.
-        if parsed.password.is_empty() {
-            self.record_peer_uri(info.key, parsed.connection_uri(info.key));
-        } else {
-            self.forget_peer_uri(info.key);
         }
-        Ok(info)
     }
 
     /// Подключиться по голому `SocketAddr` (без строки URI).
@@ -1421,7 +1585,7 @@ impl Inner {
     /// публикации в `uu.peers` URI синтезируется как
     /// `tcp://ip:port?key=<hex>`; при непустом пароле URI не сохраняется.
     async fn connect_peer(
-        &self,
+        inner: &Arc<Self>,
         addr: SocketAddr,
         expected: Option<PublicKey>,
         password: &[u8],
@@ -1432,40 +1596,48 @@ impl Inner {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connect timed out"))??;
         stream.set_nodelay(true)?;
-        let info = self
-            .connect_stream(stream, addr, expected, password, priority, origin)
-            .await?;
-        if password.is_empty() {
-            self.record_peer_uri(info.key, tcp_uri(addr, info.key));
-        } else {
-            self.forget_peer_uri(info.key);
-        }
-        Ok(info)
+        Self::connect_stream(
+            inner,
+            stream,
+            ConnectSession {
+                addr,
+                expected,
+                password,
+                priority,
+                origin,
+                uri: Some(SessionUri::Tcp(addr)),
+            },
+        )
+        .await
     }
 
     /// Выполнить `meta`-handshake поверх готового транспорта и запустить
     /// session-loop.
     ///
-    /// Проверяет `expected`, если он задан, записывает [`PeerOrigin`] и
+    /// Проверяет `expected`, если он задан, записывает [`PeerOrigin`] и URI
+    /// сессии (с проверкой поколения), запускает супервизор сессии и
     /// дожидается регистрации пира в ironwood (до одной секунды), чтобы
-    /// вызывающий код сразу видел соединение в [`Yggdrasil::peer_origins`].
-    /// URI здесь не сохраняется: это делает вызывающая сторона, которая
-    /// знает исходную строку.
+    /// вызывающий код сразу видел соединение в
+    /// [`Yggdrasil::peer_origins`].
     async fn connect_stream<S>(
-        &self,
+        inner: &Arc<Self>,
         mut stream: S,
-        addr: SocketAddr,
-        expected: Option<PublicKey>,
-        password: &[u8],
-        priority: u8,
-        origin: PeerOrigin,
+        session: ConnectSession<'_>,
     ) -> io::Result<PeerInfo>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
+        let ConnectSession {
+            addr,
+            expected,
+            password,
+            priority,
+            origin,
+            uri,
+        } = session;
         let meta = timeout(
             CONNECT_TIMEOUT,
-            handshake_async(&mut stream, &self.secret, password, priority),
+            handshake_async(&mut stream, &inner.secret, password, priority),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer handshake timed out"))??;
@@ -1477,22 +1649,29 @@ impl Inner {
                 "peer public key does not match URI",
             ));
         }
-        self.record_peer_origin(meta.public_key, origin);
+        let key = meta.public_key;
+        let generation = inner.begin_peer_session(key, origin);
+        let uri_action = match uri {
+            Some(SessionUri::Parsed(parsed)) if parsed.password.is_empty() => {
+                SessionUriAction::Set(parsed.connection_uri(key))
+            }
+            Some(SessionUri::Tcp(uri_addr)) if password.is_empty() => {
+                SessionUriAction::Set(tcp_uri(uri_addr, key))
+            }
+            Some(SessionUri::Parsed(_) | SessionUri::Tcp(_)) => SessionUriAction::Clear,
+            None => SessionUriAction::Keep,
+        };
+        inner.record_session_uri(key, generation, uri_action);
         let info = PeerInfo {
-            key: meta.public_key,
+            key,
             address: addr,
             priority,
             origin,
         };
-        let node = Arc::clone(&self.node);
-        let key = meta.public_key;
-        let task = tokio::spawn(async move {
-            let _ = spawn_conn(node, key, Box::new(stream), priority).await;
-        });
-        self.push_task(task);
+        Self::spawn_peer_session(inner, key, stream, priority, generation);
         // Дать session-loop зарегистрировать пира до возврата из API.
         for _ in 0..100 {
-            if self.node.peer_keys().contains(&key) {
+            if inner.node.peer_keys().contains(&key) {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -1509,28 +1688,142 @@ impl Inner {
         tasks.push(task);
     }
 
-    /// Запомнить причину подключения к пиру.
-    pub(crate) fn record_peer_origin(&self, key: PublicKey, origin: PeerOrigin) {
+    /// Разрешён ли входящий пир с данным ключом.
+    pub(crate) fn key_allowed(&self, key: PublicKey) -> bool {
+        self.allowed_public_keys
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&key))
+    }
+
+    /// Начать сессию пира и запомнить причину подключения.
+    ///
+    /// Возвращает поколение сессии для [`Self::finish_peer_session`].
+    /// Поколение и метаданные обновляются под одним lock'ом, чтобы очистка
+    /// старой сессии не могла стереть данные только что начатой новой.
+    pub(crate) fn begin_peer_session(&self, key: PublicKey, origin: PeerOrigin) -> u64 {
+        let generation = self
+            .next_session_generation
+            .fetch_add(1, Ordering::Relaxed);
+        let mut generations = self
+            .session_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        generations.insert(key, generation);
         self.peer_origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, origin);
+        drop(generations);
+        generation
     }
 
-    /// Запомнить URI, по которому мы подключились к пиру.
-    pub(crate) fn record_peer_uri(&self, key: PublicKey, uri: String) {
-        self.peer_uris
+    /// Записать или удалить транспортный URI текущей сессии.
+    pub(crate) fn record_session_uri(
+        &self,
+        key: PublicKey,
+        generation: u64,
+        action: SessionUriAction,
+    ) {
+        if matches!(action, SessionUriAction::Keep) {
+            return;
+        }
+        let generations = self
+            .session_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = generations.get(&key) == Some(&generation);
+        drop(generations);
+        if !current {
+            return;
+        }
+        let mut uris = self
+            .peer_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match action {
+            SessionUriAction::Keep => {}
+            SessionUriAction::Set(uri) => {
+                uris.insert(key, uri);
+            }
+            SessionUriAction::Clear => {
+                uris.remove(&key);
+            }
+        }
+    }
+
+    /// Завершить сессию и удалить её метаданные, если это была последняя
+    /// активная сессия этого ключа.
+    ///
+    /// Если за время жизни старой сессии успела начаться новая, её запись
+    /// сохраняется: очистка выполняется только при отсутствии более нового
+    /// поколения и активных пиров с этим ключом. Lock поколений удерживается
+    /// на время проверки и очистки, чтобы [`Self::begin_peer_session`] не мог
+    /// вклиниться между ними.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the generation lock must stay held until metadata cleanup so begin_peer_session cannot interleave"
+    )]
+    pub(crate) fn finish_peer_session(&self, key: PublicKey, generation: u64) {
+        let mut generations = self
+            .session_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if generations.get(&key) == Some(&generation) {
+            generations.remove(&key);
+        }
+        if generations.contains_key(&key) {
+            return;
+        }
+        if self.node.peer_keys().contains(&key) {
+            return;
+        }
+        self.peer_origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, uri);
-    }
-
-    /// Убрать URI пира, например при переподключении через пароль.
-    pub(crate) fn forget_peer_uri(&self, key: PublicKey) {
+            .remove(&key);
         self.peer_uris
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
+        self.connected_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, value| *value != key);
+    }
+
+    /// Запустить session-loop для установленного соединения и очистить
+    /// метаданные сессии после его завершения.
+    pub(crate) fn spawn_peer_session<S>(
+        inner: &Arc<Self>,
+        key: PublicKey,
+        stream: S,
+        priority: u8,
+        generation: u64,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        struct SessionCleanup {
+            inner: Arc<Inner>,
+            key: PublicKey,
+            generation: u64,
+        }
+        impl Drop for SessionCleanup {
+            fn drop(&mut self) {
+                self.inner.finish_peer_session(self.key, self.generation);
+            }
+        }
+
+        let cleanup = SessionCleanup {
+            inner: Arc::clone(inner),
+            key,
+            generation,
+        };
+        let node = Arc::clone(inner.node());
+        let task = tokio::spawn(async move {
+            let _cleanup = cleanup;
+            let _ = spawn_conn(node, key, Box::new(stream), priority).await;
+        });
+        inner.push_task(task);
     }
 
     /// Запросить `node_info` у пира. Используется публичным API и
@@ -1607,13 +1900,13 @@ impl Inner {
     /// работает только между узлами, которые его поддерживают. Ошибки
     /// (таймаут `node_info`, неудачное подключение) не фатальны и пишутся в
     /// `debug`.
-    async fn autopeer_once(&self) {
-        let peers = self.node.peer_keys();
+    async fn autopeer_once(inner: &Arc<Self>) {
+        let peers = inner.node.peer_keys();
         if peers.is_empty() {
             return;
         }
         let peer = peers[random_index(peers.len())];
-        let info = match self.request_node_info(peer).await {
+        let info = match inner.request_node_info(peer).await {
             Ok(info) => info,
             Err(error) => {
                 debug!(
@@ -1629,7 +1922,7 @@ impl Inner {
             return;
         }
         for uri in uu.autopeering.into_iter().take(AUTOPEER_MAX_ADDRESSES) {
-            self.autopeer_connect(&uri).await;
+            Self::autopeer_connect(inner, &uri).await;
         }
     }
 
@@ -1645,27 +1938,28 @@ impl Inner {
     /// При успехе URI → ключ сохраняется в `connected_uris`, а
     /// [`Self::connect_uri`] записывает URI в `peer_uris` для `uu.peers`.
     /// Приоритет подключения — [`PeerOrigin::Autopeer`].
-    async fn autopeer_connect(&self, uri: &str) {
-        let known = self
+    async fn autopeer_connect(inner: &Arc<Self>, uri: &str) {
+        let known = inner
             .connected_uris
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(uri)
             .copied();
         if let Some(key) = known
-            && self.node.peer_keys().contains(&key)
+            && inner.node.peer_keys().contains(&key)
         {
             return;
         }
         if let Ok(parsed) = PeerUri::parse(uri)
             && let Some(key) = parsed.key
-            && self.node.peer_keys().contains(&key)
+            && inner.node.peer_keys().contains(&key)
         {
             return;
         }
-        match self.connect_uri(uri, PeerOrigin::Autopeer).await {
+        match Self::connect_uri(inner, uri, PeerOrigin::Autopeer).await {
             Ok(info) => {
-                self.connected_uris
+                inner
+                    .connected_uris
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(uri.to_owned(), info.key);
@@ -2129,17 +2423,28 @@ impl Inner {
 
         let (writer, reader) = device.split()?;
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+        // Останавливает все три TUN-задачи, если устройство закрылось или
+        // одна из сторон канала отвалилась: иначе writer/rx оставались бы
+        // жить после исчезновения TUN, а пакеты копились бы в канале.
+        let tun_cancel = CancellationToken::new();
 
         // TUN -> yggdrasil.
         {
             let inner = Arc::clone(self);
             let mut reader = reader;
+            let cancel = tun_cancel.clone();
             let task = tokio::spawn(async move {
                 let mut buf = vec![0u8; TUN_BUF_SIZE];
                 loop {
-                    let n = match reader.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
+                    let n = tokio::select! {
+                        () = cancel.cancelled() => break,
+                        result = reader.read(&mut buf) => match result {
+                            Ok(0) | Err(_) => {
+                                cancel.cancel();
+                                break;
+                            }
+                            Ok(n) => n,
+                        },
                     };
                     if n < 40 || buf[0] >> 4 != 6 {
                         continue;
@@ -2200,14 +2505,28 @@ impl Inner {
         // yggdrasil -> TUN.
         {
             let inner = Arc::clone(self);
+            let cancel = tun_cancel.clone();
             let task = tokio::spawn(async move {
                 let mut buf = vec![0u8; TUN_BUF_SIZE];
                 loop {
-                    let Ok((n, _)) = inner.node.recv_from(&mut buf).await else {
+                    let packet = tokio::select! {
+                        () = cancel.cancelled() => break,
+                        result = inner.node.recv_from(&mut buf) => result,
+                    };
+                    let Ok((n, _)) = packet else {
+                        cancel.cancel();
                         break;
                     };
-                    if n > 1 && buf[0] == 1 && tx.send(buf[1..n].to_vec()).await.is_err() {
-                        break;
+                    if n > 1 && buf[0] == 1 {
+                        let data = buf[1..n].to_vec();
+                        let sent = tokio::select! {
+                            () = cancel.cancelled() => break,
+                            result = tx.send(data) => result,
+                        };
+                        if sent.is_err() {
+                            cancel.cancel();
+                            break;
+                        }
                     }
                 }
             });
@@ -2217,9 +2536,15 @@ impl Inner {
         // writer
         {
             let mut writer = writer;
+            let cancel = tun_cancel;
             let task = tokio::spawn(async move {
                 while let Some(packet) = rx.recv().await {
-                    if writer.write_all(&packet).await.is_err() {
+                    let result = tokio::select! {
+                        () = cancel.cancelled() => break,
+                        result = writer.write_all(&packet) => result,
+                    };
+                    if result.is_err() {
+                        cancel.cancel();
                         break;
                     }
                 }
@@ -2633,6 +2958,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_peer_keys() {
+        for uri in [
+            "tcp://example.com:1?key=",
+            "tcp://example.com:1?key=abcd",
+            "tcp://example.com:1?key=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "tcp://example.com:1?key=000000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let error = PeerUri::parse(uri).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{uri}");
+        }
+    }
+
+    #[test]
     fn hex_roundtrip() {
         let key = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
         assert_eq!(unhex(&hex(key.as_bytes())), Some(*key.as_bytes()));
@@ -2663,6 +3001,9 @@ mod tests {
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
             peer_uris: Mutex::new(HashMap::new()),
+            allowed_public_keys: None,
+            session_generations: Mutex::new(HashMap::new()),
+            next_session_generation: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -2696,6 +3037,9 @@ mod tests {
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
             peer_uris: Mutex::new(HashMap::new()),
+            allowed_public_keys: None,
+            session_generations: Mutex::new(HashMap::new()),
+            next_session_generation: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -2723,10 +3067,65 @@ mod tests {
             connected_uris: Mutex::new(HashMap::new()),
             peer_origins: Mutex::new(HashMap::new()),
             peer_uris: Mutex::new(HashMap::new()),
+            allowed_public_keys: None,
+            session_generations: Mutex::new(HashMap::new()),
+            next_session_generation: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
         }
+    }
+
+    #[test]
+    fn session_generation_preserves_new_metadata_and_cleans_up() {
+        let inner = inner_with_node_info(NodeInfoConfig::default());
+        let key = SigningKey::from_bytes(&[0x55; 32]).verifying_key();
+        let first = inner.begin_peer_session(key, PeerOrigin::Explicit);
+        inner.record_session_uri(
+            key,
+            first,
+            SessionUriAction::Set("tcp://old.example:1".to_owned()),
+        );
+        inner
+            .connected_uris
+            .lock()
+            .unwrap()
+            .insert("tcp://old.example:1".to_owned(), key);
+        inner.record_session_uri(key, first, SessionUriAction::Clear);
+        assert!(!inner.peer_uris.lock().unwrap().contains_key(&key));
+
+        inner.record_session_uri(
+            key,
+            first,
+            SessionUriAction::Set("tcp://old.example:2".to_owned()),
+        );
+        let second = inner.begin_peer_session(key, PeerOrigin::Multicast);
+        inner.record_session_uri(
+            key,
+            second,
+            SessionUriAction::Set("tcp://new.example:3".to_owned()),
+        );
+
+        // Завершение старой сессии не должно стирать данные новой.
+        inner.finish_peer_session(key, first);
+        assert_eq!(
+            inner.peer_origins.lock().unwrap().get(&key),
+            Some(&PeerOrigin::Multicast)
+        );
+        assert_eq!(
+            inner.peer_uris.lock().unwrap().get(&key).map(String::as_str),
+            Some("tcp://new.example:3")
+        );
+        assert_eq!(
+            inner.session_generations.lock().unwrap().get(&key),
+            Some(&second)
+        );
+
+        inner.finish_peer_session(key, second);
+        assert!(!inner.peer_origins.lock().unwrap().contains_key(&key));
+        assert!(!inner.peer_uris.lock().unwrap().contains_key(&key));
+        assert!(!inner.session_generations.lock().unwrap().contains_key(&key));
+        assert!(inner.connected_uris.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2823,8 +3222,8 @@ mod live_tests {
             .await
             .expect("ws peer");
         assert_eq!(peer.key, b.public_key());
-        assert!(a.node().peer_keys().contains(&b.public_key()));
-        assert!(b.node().peer_keys().contains(&a.public_key()));
+        wait_for_peer(&a, b.public_key()).await;
+        wait_for_peer(&b, a.public_key()).await;
         a.close();
         b.close();
     }
@@ -3051,7 +3450,7 @@ mod live_tests {
         a.peer_tcp(b_addr.ip(), b_addr.port()).await.unwrap();
         assert!(!a.node().peer_keys().contains(&c.public_key()));
 
-        a.inner.autopeer_once().await;
+        Inner::autopeer_once(&a.inner).await;
         assert!(a.node().peer_keys().contains(&c.public_key()));
         assert_eq!(a.peer_origin(c.public_key()), Some(PeerOrigin::Autopeer));
         assert_eq!(a.peer_origin(b.public_key()), Some(PeerOrigin::Explicit));
@@ -3059,7 +3458,7 @@ mod live_tests {
 
         // Повторный опрос не должен плодить второй линк на тот же узел.
         let links = a.node().peer_count();
-        a.inner.autopeer_once().await;
+        Inner::autopeer_once(&a.inner).await;
         assert_eq!(a.node().peer_count(), links);
 
         a.close();
@@ -3085,7 +3484,7 @@ mod live_tests {
         let a = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
         a.peer_tcp(b_addr.ip(), b_addr.port()).await.unwrap();
 
-        a.inner.autopeer_once().await;
+        Inner::autopeer_once(&a.inner).await;
         assert!(!a.node().peer_keys().contains(&c.public_key()));
         assert_eq!(a.node().peer_count(), 1);
 
@@ -3272,6 +3671,131 @@ mod live_tests {
         assert_eq!(&buf[..n], b"ok");
         a.close();
         b.close();
+    }
+
+    #[tokio::test]
+    async fn allowed_public_keys_filters_incoming_tcp() {
+        let c = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let config = YggdrasilConfig {
+            allowed_public_keys: vec![c.public_key()],
+            ..YggdrasilConfig::default()
+        };
+        let a = Yggdrasil::new(config).await.unwrap();
+        let addr = a
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        let b = Yggdrasil::new(YggdrasilConfig::default()).await.unwrap();
+        let _ = b.peer_tcp(addr.ip(), addr.port()).await;
+        sleep(Duration::from_millis(200)).await;
+        assert!(!a.node().peer_keys().contains(&b.public_key()));
+        assert!(!b.node().peer_keys().contains(&a.public_key()));
+        assert_eq!(a.peer_origin(b.public_key()), None);
+
+        c.peer_tcp(addr.ip(), addr.port()).await.expect("allowed peer");
+        wait_for_peer(&a, c.public_key()).await;
+        wait_for_peer(&c, a.public_key()).await;
+        assert_eq!(a.peer_origin(c.public_key()), Some(PeerOrigin::Explicit));
+
+        a.close();
+        b.close();
+        c.close();
+    }
+
+    #[tokio::test]
+    async fn allowed_public_keys_rejects_weak_library_key() {
+        let weak_bytes: [u8; 32] = [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x85,
+        ];
+        let weak = PublicKey::from_bytes(&weak_bytes).expect("ed25519 parses weak key bytes");
+        let config = YggdrasilConfig {
+            allowed_public_keys: vec![weak],
+            ..YggdrasilConfig::default()
+        };
+        let Err(error) = Yggdrasil::new(config).await else {
+            panic!("weak allowed key must be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("allowed_public_keys"));
+    }
+
+    #[tokio::test]
+    async fn peer_metadata_is_cleaned_after_disconnect_and_reconnect() {
+        let a_key = SigningKey::from_bytes(&[0x61; 32]);
+        let a = Yggdrasil::new(YggdrasilConfig {
+            private_key: a_key.clone(),
+            ..YggdrasilConfig::default()
+        })
+        .await
+        .unwrap();
+        let addr = a
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        let mut b_config = YggdrasilConfig::default();
+        b_config.node_info.uu.enabled = true;
+        b_config.node_info.uu.include_peers = true;
+        let b = Yggdrasil::new(b_config).await.unwrap();
+        let uri = format!(
+            "tcp://{}:{}?key={}",
+            addr.ip(),
+            addr.port(),
+            hex(a.public_key().as_bytes())
+        );
+        b.peer_uri(&uri).await.expect("peer_uri");
+        wait_for_peer(&b, a.public_key()).await;
+        let info = b.node_info();
+        let peers = info
+            .pointer("/uu/peers")
+            .and_then(Value::as_array)
+            .expect("uu.peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].get("uri"), Some(&json!(uri)));
+
+        a.close();
+        for _ in 0..500 {
+            if !b.node().peer_keys().contains(&a.public_key()) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!b.node().peer_keys().contains(&a.public_key()));
+        assert_eq!(b.peer_origin(a.public_key()), None);
+        let info = b.node_info();
+        let peers = info
+            .pointer("/uu/peers")
+            .and_then(Value::as_array)
+            .expect("uu.peers");
+        assert_eq!(peers.len(), 0);
+
+        // Переподключение с тем же ключом записывает актуальный URI заново.
+        let a2 = Yggdrasil::new(YggdrasilConfig {
+            private_key: a_key,
+            ..YggdrasilConfig::default()
+        })
+        .await
+        .unwrap();
+        let addr2 = a2
+            .listen_tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let uri2 = format!(
+            "tcp://{}:{}?key={}",
+            addr2.ip(),
+            addr2.port(),
+            hex(a2.public_key().as_bytes())
+        );
+        b.peer_uri(&uri2).await.expect("peer_uri reconnect");
+        wait_for_peer(&b, a2.public_key()).await;
+        let info = b.node_info();
+        assert_eq!(info.pointer("/uu/peers/0/uri"), Some(&json!(uri2)));
+
+        b.close();
+        a2.close();
     }
 
     #[tokio::test]

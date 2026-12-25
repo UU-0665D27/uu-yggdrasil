@@ -44,9 +44,9 @@ use crate::{
     ironwood::network::{
         PublicKey, handshake_async,
         link::{LINK_VERSION_MAJOR, LINK_VERSION_MINOR},
-        public_key_from_bytes, spawn_conn,
+        public_key_from_bytes,
     },
-    yggdrasil::{Inner, PeerOrigin, tcp_uri},
+    yggdrasil::{Inner, PeerOrigin, SessionUriAction, tcp_uri},
 };
 
 const MULTICAST_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x0114);
@@ -84,11 +84,8 @@ pub(crate) fn start(
     inner: &Arc<Inner>,
     config: Vec<MulticastInterfaceConfig>,
 ) -> io::Result<Multicast> {
-    let patterns: Vec<MulticastInterfaceConfig> = config
-        .into_iter()
-        .filter(|config| config.beacon || config.listen)
-        .collect();
-    if patterns.is_empty() {
+    let patterns: Vec<MulticastInterfaceConfig> = config;
+    if !patterns.iter().any(|config| config.beacon || config.listen) {
         debug!("multicast: all interfaces disabled");
         return Ok(Multicast {
             cancel: CancellationToken::new(),
@@ -237,6 +234,21 @@ fn create_multicast_socket() -> io::Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
+/// Найти правило для интерфейса: первое совпадение по glob выигрывает.
+///
+/// `None`, если не совпало ни одно правило или совпавшее правило выключает и
+/// beacon, и listen. Раньше выключенные правила отфильтровывались до
+/// сопоставления, поэтому исключить `docker*` перед общим `*` было нельзя.
+fn match_rule<'a>(
+    patterns: &'a [MulticastInterfaceConfig],
+    name: &str,
+) -> Option<&'a MulticastInterfaceConfig> {
+    patterns
+        .iter()
+        .find(|config| glob_match(&config.filter, name))
+        .filter(|config| config.beacon || config.listen)
+}
+
 fn discover_interfaces(
     public_key: PublicKey,
     patterns: &[MulticastInterfaceConfig],
@@ -277,33 +289,27 @@ fn discover_interfaces(
     let now = Instant::now();
     let mut result = HashMap::new();
     for (name, (index, addrs)) in by_name {
-        for config in patterns {
-            if !config.beacon && !config.listen {
-                continue;
-            }
-            if !glob_match(&config.filter, &name) {
-                continue;
-            }
-            let password = config.password.as_bytes().to_vec();
-            let hash = auth_hash(public_key.as_bytes(), &password);
-            result.insert(
-                name,
-                InterfaceState {
-                    index,
-                    addrs,
-                    beacon: config.beacon,
-                    listen: config.listen,
-                    joined: false,
-                    port: config.port,
-                    priority: config.priority,
-                    password,
-                    hash,
-                    beacon_interval: Duration::from_secs(1),
-                    last_beacon: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
-                },
-            );
-            break;
-        }
+        let Some(config) = match_rule(patterns, &name) else {
+            continue;
+        };
+        let password = config.password.as_bytes().to_vec();
+        let hash = auth_hash(public_key.as_bytes(), &password);
+        result.insert(
+            name,
+            InterfaceState {
+                index,
+                addrs,
+                beacon: config.beacon,
+                listen: config.listen,
+                joined: false,
+                port: config.port,
+                priority: config.priority,
+                password,
+                hash,
+                beacon_interval: Duration::from_secs(1),
+                last_beacon: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
+            },
+        );
     }
     result
 }
@@ -618,25 +624,60 @@ async fn receiver_loop(
             %address,
             "multicast: discovered peer"
         );
-        let inner = Arc::clone(&inner);
-        let tls = Arc::clone(&tls);
-        let pending = Arc::clone(&in_progress);
         let password = interface.password.clone();
         let priority = interface.priority;
-        tokio::spawn(async move {
-            if let Err(error) =
-                connect_tls(&inner, &tls, address, peer_key, priority, &password).await
-            {
-                debug!(
-                    peer = %crate::config::hex(peer_key.as_bytes()),
-                    %address,
-                    %error,
-                    "multicast: connect failed"
-                );
-            }
-            pending.lock().await.remove(&peer_key);
-        });
+        spawn_connect(
+            &inner,
+            &tls,
+            &in_progress,
+            &cancel,
+            address,
+            peer_key,
+            priority,
+            password,
+        );
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "helper carries the discovered peer connection parameters without allocating a struct"
+)]
+fn spawn_connect(
+    inner: &Arc<Inner>,
+    tls: &Arc<TlsConfigs>,
+    in_progress: &Arc<Mutex<HashSet<PublicKey>>>,
+    cancel: &CancellationToken,
+    address: SocketAddrV6,
+    peer_key: PublicKey,
+    priority: u8,
+    password: Vec<u8>,
+) {
+    let inner = Arc::clone(inner);
+    let tls = Arc::clone(tls);
+    let pending = Arc::clone(in_progress);
+    let connect_cancel = cancel.clone();
+    tokio::spawn(async move {
+        if let Err(error) = connect_tls(
+            &inner,
+            &tls,
+            address,
+            peer_key,
+            priority,
+            &password,
+            &connect_cancel,
+        )
+        .await
+        {
+            debug!(
+                peer = %crate::config::hex(peer_key.as_bytes()),
+                %address,
+                %error,
+                "multicast: connect failed"
+            );
+        }
+        pending.lock().await.remove(&peer_key);
+    });
 }
 
 struct ListeningInterface {
@@ -868,8 +909,10 @@ async fn start_tls_listener(
                         break;
                     }
                     debug!(%error, "multicast: listener accept error");
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
+                    tokio::select! {
+                        () = task_cancel.cancelled() => break,
+                        () = sleep(Duration::from_millis(100)) => continue,
+                    }
                 }
             };
             let acceptor = acceptor.clone();
@@ -878,19 +921,30 @@ async fn start_tls_listener(
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
                 let _ = stream.set_nodelay(true);
-                let tls_stream = tokio::select! {
+                // Bounded, чтобы клиент, застрявший в TLS handshake, не держал
+                // сокет и задачу бесконечно.
+                let mut tls_stream = tokio::select! {
                     () = cancel.cancelled() => return,
-                    result = acceptor.accept(stream) => result,
+                    result = timeout(CONNECT_TIMEOUT, acceptor.accept(stream)) => match result {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            debug!(%peer, %error, "multicast: TLS accept failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(%peer, "multicast: TLS accept timed out");
+                            return;
+                        }
+                    },
                 };
-                let Ok(mut tls_stream) = tls_stream else {
-                    debug!(%peer, "multicast: TLS accept failed");
-                    return;
-                };
-                let result = timeout(
+                let handshake = timeout(
                     CONNECT_TIMEOUT,
                     handshake_async(&mut tls_stream, inner.secret(), &password, priority),
-                )
-                .await;
+                );
+                let result = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    result = handshake => result,
+                };
                 let Ok(Ok(meta)) = result else {
                     debug!(%peer, "multicast: handshake failed");
                     return;
@@ -904,14 +958,17 @@ async fn start_tls_listener(
                     %peer,
                     "multicast: inbound TLS peer connected"
                 );
-                inner.record_peer_origin(meta.public_key, PeerOrigin::Multicast);
-                let _ = spawn_conn(
-                    Arc::clone(inner.node()),
+                // Multicast — аналог ListenLocal в yggdrasil-go: входящие
+                // локальные пиры не фильтруются allowed_public_keys.
+                let generation =
+                    inner.begin_peer_session(meta.public_key, PeerOrigin::Multicast);
+                Inner::spawn_peer_session(
+                    &inner,
                     meta.public_key,
-                    Box::new(tls_stream),
+                    tls_stream,
                     priority,
-                )
-                .await;
+                    generation,
+                );
             });
         }
     });
@@ -925,43 +982,53 @@ async fn connect_tls(
     expected: PublicKey,
     priority: u8,
     password: &[u8],
+    cancel: &CancellationToken,
 ) -> io::Result<()> {
-    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "multicast TCP connect timed out")
-        })??;
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address));
+    let stream = tokio::select! {
+        () = cancel.cancelled() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "multicast connect cancelled"));
+        }
+        result = tcp => result
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "multicast TCP connect timed out"))??,
+    };
     stream.set_nodelay(true)?;
     let server_name = rustls::pki_types::ServerName::IpAddress(IpAddr::V6(*address.ip()).into());
     let connector = TlsConnector::from(Arc::clone(&tls.client));
-    let mut stream = timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "multicast TLS connect timed out")
-        })??;
-    let meta = timeout(
+    let tls_connect = timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream));
+    let mut stream = tokio::select! {
+        () = cancel.cancelled() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "multicast connect cancelled"));
+        }
+        result = tls_connect => result
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "multicast TLS connect timed out"))??,
+    };
+    let handshake = timeout(
         CONNECT_TIMEOUT,
         handshake_async(&mut stream, inner.secret(), password, priority),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "multicast handshake timed out"))??;
+    );
+    let meta = tokio::select! {
+        () = cancel.cancelled() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "multicast connect cancelled"));
+        }
+        result = handshake => result
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "multicast handshake timed out"))??,
+    };
     if meta.public_key != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "multicast peer key does not match beacon",
         ));
     }
-    inner.record_peer_origin(expected, PeerOrigin::Multicast);
+    let generation = inner.begin_peer_session(expected, PeerOrigin::Multicast);
     // Multicast с паролем считаем приватным: URI не публикуем.
-    if password.is_empty() {
-        inner.record_peer_uri(expected, tcp_uri(SocketAddr::V6(address), expected));
+    let uri_action = if password.is_empty() {
+        SessionUriAction::Set(tcp_uri(SocketAddr::V6(address), expected))
     } else {
-        inner.forget_peer_uri(expected);
-    }
-    let node = Arc::clone(inner.node());
-    tokio::spawn(async move {
-        let _ = spawn_conn(node, expected, Box::new(stream), priority).await;
-    });
+        SessionUriAction::Clear
+    };
+    inner.record_session_uri(expected, generation, uri_action);
+    Inner::spawn_peer_session(inner, expected, stream, priority, generation);
     Ok(())
 }
 
@@ -1011,6 +1078,39 @@ mod tests {
         assert_eq!(secret.len(), 64);
         assert_ne!(open, secret);
         assert_eq!(open, auth_hash(&key, &[]));
+    }
+
+    fn rule(filter: &str, beacon: bool, listen: bool) -> MulticastInterfaceConfig {
+        MulticastInterfaceConfig {
+            filter: filter.to_owned(),
+            beacon,
+            listen,
+            ..MulticastInterfaceConfig::default()
+        }
+    }
+
+    #[test]
+    fn disabled_rule_excludes_interface() {
+        let patterns = vec![
+            rule("docker*", false, false),
+            rule("*", true, true),
+        ];
+        assert!(match_rule(&patterns, "docker0").is_none());
+        let eth = match_rule(&patterns, "eth0").expect("eth matches catch-all");
+        assert!(eth.beacon && eth.listen);
+    }
+
+    #[test]
+    fn first_matching_rule_wins() {
+        let patterns = vec![
+            rule("eth*", true, false),
+            rule("*", true, true),
+        ];
+        let eth = match_rule(&patterns, "eth3").expect("specific rule");
+        assert!(eth.beacon);
+        assert!(!eth.listen);
+        let wlan = match_rule(&patterns, "wlan0").expect("catch-all");
+        assert!(wlan.listen);
     }
 
     #[test]

@@ -124,6 +124,48 @@ QUIC-адреса синтетические: IPv6-адрес выводится
 
 ## 2. Текущие задачи по `uu-yggdrasil`
 
+### Синхронизация с upstream (0.5.16 / ironwood 92de31e0 / ygg-rs 0.3.3)
+
+Выполнена синхронизация с `yggdrasil-go` `0.5.16` (`acedffb`, диапазон
+`c26760b..acedffb`), `Arceliar/ironwood`
+`92de31e0fe098c4f99f5569795200e9850d55c64` (PR #54–#58) и применимыми
+исправлениями `ygg-rs` до `0325a5f` (`v0.3.3`). Подробный чеклист и
+обоснования неприменимости Go-специфичных пунктов — в `ROADMAP.md`.
+
+- [x] Маршрутизация/pathfinder: приоритеты линков в `lookup`, `port_changed`
+  для `best_parent`, notify/broken для себя, порядок `seq`, проверка
+  low-order/неканонических ключей.
+- [x] Пиры/листенеры: проверка длины и валидности pinned `key=`,
+  регистрация только после `meta`-handshake, таймауты TCP/WS/TLS и
+  `meta`-handshake (10 с), отмена accept-циклов и handshake по shutdown,
+  очистка метаданных завершившихся сессий с защитой от гонки переподключения
+  (поколение сессии), самоподключение отклоняется.
+- [x] `allowed_public_keys`: корневая опция TOML/JSON/`YggdrasilConfig`;
+  malformed hex/длина/weak-ключ — фатальная ошибка; фильтрует входящие
+  обычные TCP/WS-listener'ы, но не multicast; misplaced внутри `[node_info]`
+  логируется предупреждением.
+- [x] `multicast`: первое совпавшее glob-правило выигрывает (включая
+  `beacon = false && listen = false` как исключение); listener'ы
+  отменяются при `close()`, TLS accept и `meta`-handshake с таймаутами.
+- [x] `quic`: таймауты handshake/ожидания первого входящего потока и
+  открытия потока, отмена при shutdown, проверка ключа из сертификата,
+  очистка кэша соединений. Лимит `max_concurrent_bidi_streams(1)` не
+  применяется намеренно — порт поддерживает несколько stream'ов в одном
+  соединении.
+- [x] TUN: при закрытии/отключении устройства или канала отменяются все три
+  задачи (reader/writer/ygg->TUN) и закрывается канал; in-app режим без TUN
+  не затронут.
+- [x] Приватность `node_info`: URI с непустым `password=` не публикуются в
+  `uu.autopeering`/`uu.peers`; исходные значения в конфиге сохраняются.
+  `uu.peers` содержит транспортный URI (`tcp://ip:port?key=...` для
+  `peer_tcp`/multicast; у входящих соединений `uri` отсутствует).
+- [x] Документация и константы: `src/cli.rs` (`0.5.16`/`acedffb`,
+  `92de31e0`, `0325a5f`), `README.md`, `AGENTS.md`, `ROADMAP.md`.
+- Не переносились как Go/`ygg-rs`-специфичные: Go-карта `_links` с типом
+  ссылки/backoff/`kick`, `findSuitableIP`/Android source-binding, JSON
+  admin-сокет (в порте есть overlay `control`/debug API), пул TUN-буферов
+  и `setupFD`/`CreateUnmonitoredTUNFromFD`.
+
 - [x] RTT по каждому `SigReq`, а не по соединению.
 - [x] Публичный ключ источника для inproc TCP:
       `YggTcpListener::accept_with_key`, `YggTcpStream::peer_key`.
@@ -152,7 +194,7 @@ Go-версия этого раздела не знает и просто игн
 {"uu": {"autopeering": ["tcp://host:1234", "ws://host:443"]}}
 ```
 
-Объект собирается в коде, в TOML-конфиге его нет:
+Объект можно собрать в коде:
 
 ```rust
 config.node_info.uu = UuNodeInfo {
@@ -162,8 +204,22 @@ config.node_info.uu = UuNodeInfo {
 };
 ```
 
+или задать в TOML (секция включает расширение, `enabled` по умолчанию `true`):
+
+```toml
+[node_info.uu]
+autopeering = ["tcp://host:1234", "ws://host:443"]
+include_peers = false
+```
+
 `include_peers = true` добавляет в `uu` массив `peers` с текущими
-прямыми пирами (`key`, `address`, `origin`).
+прямыми пирами (`key`, `uri`, `origin`).
+
+Интервал фонового autopeering задаётся в корне конфига:
+
+```toml
+autopeer_interval = 30  # секунды; 0 выключает
+```
 
 Сделано:
 
@@ -182,6 +238,9 @@ config.node_info.uu = UuNodeInfo {
 - [x] Переключатель `UuNodeInfo::include_peers`: `uu.peers` перечисляет
       прямых пиров с `key`, `uri` и `origin`. URI с паролем не публикуется
       ни в `uu.autopeering`, ни в `uu.peers`; входящие линки остаются без `uri`.
+- [x] Настройка через файл: `[node_info.uu]` (`enabled`, `autopeering`,
+      `include_peers`) и `autopeer_interval` в корне; `-g` генерирует обе
+      секции.
 
 Дальше:
 

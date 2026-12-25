@@ -643,6 +643,20 @@ impl PacketDispatcher for IronwoodDispatcherRef<'_> {
 
 // ──────────────── Async spawn ────────────────
 
+/// Снимает регистрацию пира при штатном завершении или отмене future
+/// [`spawn_conn`] (например, при `Yggdrasil::close`).
+struct Registration {
+    node: Arc<Ironwood>,
+    peer: Arc<Peer>,
+    handle: Arc<dyn PeerHandle>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.node.unregister_peer(&self.peer, &self.handle);
+    }
+}
+
 /// Async-обёртка над `session_loop_sync`: `spawn_peer` (reader + writer +
 /// keepalive) + регистрация в `Router`/`Peers`. Возвращается, когда
 /// сессия завершилась (EOF/ошибка/shutdown).
@@ -693,17 +707,28 @@ pub async fn spawn_conn(
     let dyn_handle: Arc<dyn PeerHandle> = peer.clone();
     node.register_peer(&peer, &dyn_handle);
 
+    // Снимаем регистрацию и при штатном завершении, и если future отменён
+    // (например, `Yggdrasil::close` прерывает внешнюю задачу сессии): иначе
+    // закрытый узел навсегда оставался бы с пиром в реестре.
+    let _registration = Registration {
+        node: Arc::clone(&node),
+        peer,
+        handle: dyn_handle,
+    };
+
     let _ = handle.await;
 
-    node.unregister_peer(&peer, &dyn_handle);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     async fn wait_for_peers(a: &Arc<Ironwood>, b: &Arc<Ironwood>) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while a.peer_count() != 1 || b.peer_count() != 1 {

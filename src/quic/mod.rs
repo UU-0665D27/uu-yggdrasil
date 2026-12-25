@@ -53,6 +53,9 @@ const QUIC_PORT: u16 = 4433;
 /// его нужно добавлять и здесь.
 const SESSION_TRAFFIC: u8 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Сколько входящее QUIC-соединение может не открывать первый поток
+/// (аналог `waitForStream` в `yggdrasil-go`).
+const STREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const STREAM_QUEUE: usize = 256;
@@ -149,7 +152,13 @@ impl YggdrasilQuic {
     /// # Errors
     /// Транспорт остановлен.
     pub async fn accept(&mut self) -> io::Result<QuicStream> {
-        self.incoming.recv().await.ok_or_else(transport_closed)
+        if self.shutdown.is_cancelled() {
+            return Err(transport_closed());
+        }
+        tokio::select! {
+            () = self.shutdown.cancelled() => Err(transport_closed()),
+            stream = self.incoming.recv() => stream.ok_or_else(transport_closed),
+        }
     }
 
     /// Открыть QUIC-соединение с пиром или переиспользовать существующее.
@@ -159,20 +168,21 @@ impl YggdrasilQuic {
     pub async fn connect(&self, peer: &PublicKey) -> io::Result<QuicConnection> {
         let _dial = self.dial_lock.lock().await;
 
-        let cached = {
-            let connections = self.connections.lock().await;
-            connections.get(peer).cloned()
-        };
-        if let Some(connection) = cached
-            && connection.inner.close_reason().is_none()
         {
-            trace!(
-                peer = %crate::config::hex(peer.as_bytes()),
-                "quic: reuse connection"
-            );
-            return Ok(connection);
+            let mut connections = self.connections.lock().await;
+            if let Some(connection) = connections.get(peer).cloned() {
+                if connection.inner.close_reason().is_none() {
+                    trace!(
+                        peer = %crate::config::hex(peer.as_bytes()),
+                        "quic: reuse connection"
+                    );
+                    return Ok(connection);
+                }
+                let removed = connections.remove(peer);
+                drop(connections);
+                drop(removed);
+            }
         }
-        self.connections.lock().await.remove(peer);
 
         let address = addr_for_key(peer.as_bytes());
         self.addr_to_key
@@ -223,6 +233,7 @@ impl YggdrasilQuic {
             self.incoming_sender.clone(),
             Arc::clone(&self.connections),
             self.shutdown.clone(),
+            None,
         ));
 
         Ok(connection)
@@ -468,16 +479,19 @@ async fn handle_incoming(
             return;
         }
     };
-    let connection = match timeout(HANDSHAKE_TIMEOUT, connecting).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => {
-            debug!(%remote, %error, "quic: incoming handshake failed");
-            return;
-        }
-        Err(_) => {
-            debug!(%remote, "quic: incoming handshake timed out");
-            return;
-        }
+    let connection = tokio::select! {
+        () = shutdown.cancelled() => return,
+        result = timeout(HANDSHAKE_TIMEOUT, connecting) => match result {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                debug!(%remote, %error, "quic: incoming handshake failed");
+                return;
+            }
+            Err(_) => {
+                debug!(%remote, "quic: incoming handshake timed out");
+                return;
+            }
+        },
     };
 
     if !verify_peer(&connection, peer) {
@@ -505,7 +519,14 @@ async fn handle_incoming(
         %remote,
         "quic: incoming connection accepted"
     );
-    stream_loop(connection, incoming_tx, connections, shutdown).await;
+    stream_loop(
+        connection,
+        incoming_tx,
+        connections,
+        shutdown,
+        Some(STREAM_ACCEPT_TIMEOUT),
+    )
+    .await;
 }
 
 async fn stream_loop(
@@ -513,11 +534,29 @@ async fn stream_loop(
     incoming: mpsc::Sender<QuicStream>,
     connections: Arc<tokio::sync::Mutex<HashMap<PublicKey, QuicConnection>>>,
     shutdown: CancellationToken,
+    first_stream_timeout: Option<Duration>,
 ) {
+    let mut first_stream_timeout = first_stream_timeout;
     loop {
-        let accepted = tokio::select! {
-            () = shutdown.cancelled() => break,
-            accepted = connection.inner.accept_bi() => accepted,
+        let accepted = if let Some(deadline) = first_stream_timeout.take() {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                result = timeout(deadline, connection.inner.accept_bi()) => {
+                    let Ok(accepted) = result else {
+                        debug!(
+                            peer = %crate::config::hex(connection.peer.as_bytes()),
+                            "quic: incoming connection opened no stream in time"
+                        );
+                        break;
+                    };
+                    accepted
+                }
+            }
+        } else {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                accepted = connection.inner.accept_bi() => accepted,
+            }
         };
         match accepted {
             Ok((send, recv)) => {
@@ -751,8 +790,11 @@ impl UdpSender for YggUdpSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::{Yggdrasil, YggdrasilConfig, ironwood::network::spawn_conn};
+    #[cfg(unix)]
     use ed25519_dalek::SigningKey;
+    #[cfg(unix)]
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::Instant,
@@ -772,6 +814,7 @@ mod tests {
         assert_eq!(strip_traffic_prefix(data), data);
     }
 
+    #[cfg(unix)]
     async fn connect_nodes(a: &Yggdrasil, b: &Yggdrasil) {
         let (socket_a, socket_b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         socket_a.set_nonblocking(true).expect("nonblocking a");
@@ -795,6 +838,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn node(seed: u8) -> YggdrasilConfig {
         YggdrasilConfig {
             private_key: SigningKey::from_bytes(&[seed; 32]),
@@ -844,6 +888,89 @@ mod tests {
         assert_eq!(payload, b"second");
 
         a.close();
+        b.close();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incoming_connection_without_stream_times_out() {
+        let a = Yggdrasil::new(node(0x71)).await.expect("node a");
+        let b = Yggdrasil::new(node(0x72)).await.expect("node b");
+        connect_nodes(&a, &b).await;
+
+        let _server = a.quic().expect("quic a");
+        let client = b.quic().expect("quic b");
+        let connection = timeout(Duration::from_secs(5), client.connect(&a.public_key()))
+            .await
+            .expect("connect timeout")
+            .expect("connect");
+
+        let closed = timeout(
+            STREAM_ACCEPT_TIMEOUT + Duration::from_secs(3),
+            connection.inner.closed(),
+        )
+        .await;
+        assert!(closed.is_ok(), "server must close a connection with no stream");
+
+        a.close();
+        b.close();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_is_cancelled_by_node_shutdown() {
+        let a = Yggdrasil::new(node(0x73)).await.expect("node a");
+        let mut transport = a.quic().expect("quic transport");
+        a.close();
+        let result = timeout(Duration::from_secs(1), transport.accept())
+            .await
+            .expect("accept timeout");
+        assert!(result.is_err(), "accept must stop after node shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incoming_connection_closes_on_node_shutdown() {
+        let a = Yggdrasil::new(node(0x74)).await.expect("node a");
+        let b = Yggdrasil::new(node(0x75)).await.expect("node b");
+        connect_nodes(&a, &b).await;
+
+        let server = a.quic().expect("quic a");
+        let client = b.quic().expect("quic b");
+        let connection = timeout(Duration::from_secs(5), client.connect(&a.public_key()))
+            .await
+            .expect("connect timeout")
+            .expect("connect");
+        assert_eq!(connection.peer_key(), a.public_key());
+
+        // Дождаться, пока входящее соединение зарегистрировано на сервере.
+        let server_connection = timeout(Duration::from_secs(5), async {
+            loop {
+                let connection = server.connections.lock().await.get(&b.public_key()).cloned();
+                if let Some(connection) = connection {
+                    return connection;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("incoming connection was not registered");
+
+        a.close();
+        timeout(Duration::from_secs(2), server_connection.inner.closed())
+            .await
+            .expect("connection must close on shutdown before stream timeout");
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if server.connections.lock().await.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closed connection must be removed from the cache");
+
         b.close();
     }
 

@@ -61,11 +61,9 @@ impl std::fmt::Debug for TrafficAction {
 }
 
 struct Candidate {
-    key: PublicKey,
     handle: Arc<dyn PeerHandle>,
     dist: u64,
     cost: u64,
-    prio: u8,
     order: u64,
 }
 
@@ -267,7 +265,18 @@ impl Router {
             }
         }
 
-        if self.refresh || self.do_root1 || self.do_root2 || self_info.parent != best_parent {
+        let self_port = self_info.res.port;
+        let port_changed = self
+            .responses
+            .get(&best_parent)
+            .is_some_and(|res| res.port != self_port);
+
+        if self.refresh
+            || self.do_root1
+            || self.do_root2
+            || self_info.parent != best_parent
+            || port_changed
+        {
             let res = self.responses.get(&best_parent).copied();
             if let Some(res) = res
                 && best_root != self_key
@@ -867,8 +876,13 @@ impl Router {
             if dist >= bound {
                 continue;
             }
-            if let Some(entries) = self.peers.get(k) {
-                for e in entries {
+            if let Some(entries) = self.peers.get(k)
+                && let Some(min_prio) = entries.iter().map(|e| e.handle.prio()).min()
+            {
+                // Сравнивать ссылки разных пиров можно только по их
+                // минимальному приоритету: дешёвая резервная ссылка не
+                // должна участвовать в выборе вместо основной.
+                for e in entries.iter().filter(|e| e.handle.prio() == min_prio) {
                     let pid = arc_identity(&e.handle);
                     let lag = self
                         .lags
@@ -877,11 +891,9 @@ impl Router {
                         .unwrap_or(ROUTER_UNKNOWN_LATENCY);
                     let cost = u64::try_from(lag.as_millis()).unwrap_or(u64::MAX).max(1);
                     candidates.push(Candidate {
-                        key: *k,
                         handle: Arc::clone(&e.handle),
                         dist,
                         cost,
-                        prio: e.handle.prio(),
                         order: e.handle.order(),
                     });
                 }
@@ -896,26 +908,20 @@ impl Router {
             let replace = match &best {
                 None => true,
                 Some(b) => {
-                    if c.key == b.key && c.prio < b.prio {
-                        true
-                    } else if c.key == b.key && c.prio > b.prio {
-                        false
-                    } else {
-                        let lhs = c.cost.saturating_mul(c.dist);
-                        let rhs = best_cost.saturating_mul(best_dist);
-                        match lhs.cmp(&rhs) {
+                    let lhs = c.cost.saturating_mul(c.dist);
+                    let rhs = best_cost.saturating_mul(best_dist);
+                    match lhs.cmp(&rhs) {
+                        Ordering::Less => true,
+                        Ordering::Greater => false,
+                        Ordering::Equal => match c.dist.cmp(&best_dist) {
                             Ordering::Less => true,
                             Ordering::Greater => false,
-                            Ordering::Equal => match c.dist.cmp(&best_dist) {
+                            Ordering::Equal => match c.cost.cmp(&best_cost) {
                                 Ordering::Less => true,
                                 Ordering::Greater => false,
-                                Ordering::Equal => match c.cost.cmp(&best_cost) {
-                                    Ordering::Less => true,
-                                    Ordering::Greater => false,
-                                    Ordering::Equal => c.order < b.order,
-                                },
+                                Ordering::Equal => c.order < b.order,
                             },
-                        }
+                        },
                     }
                 }
             };
@@ -1060,10 +1066,14 @@ mod tests {
 
     impl TestPeer {
         fn new(key: PublicKey, port: PeerPort, order: u64) -> Arc<Self> {
+            Self::with_prio(key, port, order, 0)
+        }
+
+        fn with_prio(key: PublicKey, port: PeerPort, order: u64, prio: u8) -> Arc<Self> {
             Arc::new(Self {
                 key,
                 port,
-                prio: 0,
+                prio,
                 order,
                 sent: Mutex::new(Vec::new()),
             })
@@ -1112,6 +1122,139 @@ mod tests {
         let crypto = Arc::new(Crypto::from_signing_key(node_sk));
         let router = Router::new(crypto, Config::default());
         (router, peer_sk)
+    }
+
+    fn set_info(
+        router: &mut Router,
+        key: PublicKey,
+        parent: PublicKey,
+        port: PeerPort,
+    ) {
+        router.infos.insert(
+            key,
+            RouterInfo {
+                parent,
+                res: RouterSigRes {
+                    req: RouterSigReq { seq: 1, nonce: 0 },
+                    port,
+                    psig: Signature::from_bytes(&[0u8; 64]),
+                },
+                sig: Signature::from_bytes(&[0u8; 64]),
+            },
+        );
+    }
+
+    fn sorted_tree() -> (Router, PublicKey, PublicKey, PublicKey) {
+        let mut nodes: Vec<(SigningKey, PublicKey)> = (1u8..=3)
+            .map(|seed| {
+                let sk = SigningKey::from_bytes(&[seed; 32]);
+                let pk = sk.verifying_key();
+                (sk, pk)
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+        let root = nodes[0].1;
+        let parent = nodes[1].1;
+        let (self_sk, self_key) = nodes.pop().expect("self key");
+        let mut router = Router::new(
+            Arc::new(Crypto::from_signing_key(self_sk)),
+            Config::default(),
+        );
+        set_info(&mut router, root, root, 0);
+        set_info(&mut router, parent, root, 1);
+        set_info(&mut router, self_key, parent, 2);
+        (router, root, parent, self_key)
+    }
+
+    fn add_link(
+        router: &mut Router,
+        key: PublicKey,
+        order: u64,
+        prio: u8,
+        lag_ms: u64,
+    ) -> Arc<dyn PeerHandle> {
+        let peer = TestPeer::with_prio(key, 1, order, prio);
+        let handle: Arc<dyn PeerHandle> = peer;
+        router.add_peer(&handle);
+        router.lags.insert(
+            arc_identity(&handle),
+            Duration::from_millis(lag_ms),
+        );
+        handle
+    }
+
+    #[test]
+    fn lookup_ignores_lower_preference_links() {
+        for _ in 0..100 {
+            let (mut router, root, parent, _) = sorted_tree();
+            let root_link = add_link(&mut router, root, 12, 0, 40);
+            let _primary = add_link(&mut router, parent, 10, 0, 100);
+            let _backup = add_link(&mut router, parent, 11, 1, 1);
+            let mut watermark = u64::MAX;
+            let next = router
+                .lookup(&[9], Some(&mut watermark))
+                .expect("next hop");
+            assert_eq!(next.key(), root_link.key());
+        }
+    }
+
+    #[test]
+    fn fix_adopts_new_port_from_same_parent() {
+        let (mut router, _, parent, self_key) = sorted_tree();
+        add_link(&mut router, parent, 10, 0, 10);
+        (router.refresh, router.do_root1, router.do_root2) = (false, false, false);
+        let mut res = RouterSigRes {
+            req: RouterSigReq { seq: 2, nonce: 0 },
+            port: 2,
+            psig: Signature::from_bytes(&[0u8; 64]),
+        };
+        router.responses.insert(parent, res);
+        router.fix();
+        assert_eq!(router.infos[&self_key].res.port, 2);
+        assert_eq!(router.infos[&self_key].parent, parent);
+
+        res.port = 7;
+        router.responses.insert(parent, res);
+        router.fix();
+        assert_eq!(router.infos[&self_key].res.port, 7);
+        assert_eq!(router.infos[&self_key].parent, parent);
+    }
+
+    #[test]
+    fn traffic_for_us_with_stale_coords_is_delivered() {
+        let (mut router, root, _parent, self_key) = sorted_tree();
+        add_link(&mut router, root, 12, 0, 40);
+        let tr = Traffic {
+            path: vec![9],
+            from: Vec::new(),
+            source: root,
+            dest: self_key,
+            watermark: u64::MAX,
+            payload: vec![1],
+        };
+        assert!(matches!(
+            router.handle_traffic(tr),
+            TrafficAction::DeliverLocal(_)
+        ));
+    }
+
+    #[test]
+    fn traffic_for_others_with_stale_coords_is_forwarded() {
+        let (mut router, root, _parent, _self_key) = sorted_tree();
+        let root_link = add_link(&mut router, root, 12, 0, 40);
+        let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let tr = Traffic {
+            path: vec![9],
+            from: Vec::new(),
+            source: root,
+            dest: other,
+            watermark: u64::MAX,
+            payload: vec![1],
+        };
+        match router.handle_traffic(tr) {
+            TrafficAction::Forward(peer, _) => assert_eq!(peer.key(), root_link.key()),
+            action => panic!("expected forward, got {action:?}"),
+        }
     }
 
     fn peer_handle(peer: &Arc<TestPeer>) -> Arc<dyn PeerHandle> {

@@ -11,8 +11,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, sync::Notify};
-use tokio_util::{io::SyncIoBridge, sync::CancellationToken};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::Notify,
+};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
 
 use crate::ironwood::{
@@ -263,7 +266,11 @@ fn decode_one_frame(r: &mut dyn Read, max_frame: u64) -> Result<Option<InFrame>,
 
     let mut frame = vec![0u8; frame_len];
     r.read_exact(&mut frame).map_err(|_| Error::ENCODE)?;
+    parse_frame(&frame).map(Some)
+}
 
+/// Разобрать тело фрейма, уже прочитанное по длине.
+fn parse_frame(frame: &[u8]) -> Result<InFrame, Error> {
     let ptype_byte = frame[0];
     let body = &frame[1..];
     let ptype = WirePacketType::try_from_byte(ptype_byte)?;
@@ -279,7 +286,54 @@ fn decode_one_frame(r: &mut dyn Read, max_frame: u64) -> Result<Option<InFrame>,
         WirePacketType::ProtoPathBroken => InFrame::PathBroken(Box::new(PathBroken::decode(body)?)),
         WirePacketType::Traffic => InFrame::Traffic(Box::new(Traffic::decode(body)?)),
     };
-    Ok(Some(iframe))
+    Ok(iframe)
+}
+
+/// Асинхронный вариант [`decode_one_frame`] для `spawn_peer`.
+///
+/// Чтение отменяемо вместе с задачей: при shutdown/EOF сокет закрывается
+/// сразу, а не остаётся в заблокированном `spawn_blocking` reader'е.
+async fn decode_one_frame_async<R>(
+    r: &mut R,
+    max_frame: u64,
+) -> Result<Option<InFrame>, Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 10];
+    let mut len_bytes = 0usize;
+    for (i, slot) in len_buf.iter_mut().enumerate() {
+        let mut b = [0u8; 1];
+        match r.read_exact(&mut b).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(_) => return Err(Error::ENCODE),
+        }
+        *slot = b[0];
+        len_bytes = i + 1;
+        if b[0] < 0x80 {
+            break;
+        }
+    }
+    if len_bytes == 0 {
+        return Err(Error::DECODE);
+    }
+
+    let mut slice = &len_buf[..len_bytes];
+    let frame_len = wire_chop_uint(&mut slice).ok_or(Error::DECODE)?;
+    if frame_len > max_frame {
+        return Err(Error::OVERSIZED_MESSAGE);
+    }
+    let frame_len = usize::try_from(frame_len).map_err(|_| Error::OVERSIZED_MESSAGE)?;
+    if frame_len == 0 {
+        return Err(Error::EMPTY_MESSAGE);
+    }
+
+    let mut frame = vec![0u8; frame_len];
+    r.read_exact(&mut frame)
+        .await
+        .map_err(|_| Error::ENCODE)?;
+    parse_frame(&frame).map(Some)
 }
 
 /// Read-only цикл: читает фреймы, зовёт dispatcher. Отправка — только через
@@ -360,6 +414,51 @@ type SplitConn = (
 // Async spawn: reader + writer + keepalive + супервизор.
 // ────────────────────────────────────────────────────────────────────
 
+/// Читатель async-сессии: разбирает входящие фреймы и отменяется вместе с
+/// shutdown, закрывая read-half сокета.
+async fn reader_loop(
+    peer: Arc<Peer>,
+    mut read_half: tokio::io::ReadHalf<Box<dyn AsyncConn>>,
+    mut dispatcher: Box<dyn PacketDispatcher>,
+    max_frame: u64,
+    shutdown: CancellationToken,
+    peer_hex: String,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            frame = decode_one_frame_async(&mut read_half, max_frame) => frame,
+        };
+        let frame = match frame {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                debug!(
+                    peer = %peer_hex,
+                    ?error,
+                    "peer: read error"
+                );
+                break;
+            }
+        };
+        trace!(
+            peer = %peer_hex,
+            kind = frame_name(&frame),
+            "peer: frame received"
+        );
+        if let Err(error) = dispatcher.dispatch(peer.as_ref(), frame) {
+            debug!(
+                peer = %peer_hex,
+                ?error,
+                "peer: dispatch error"
+            );
+            break;
+        }
+    }
+    shutdown.cancel();
+}
+
 /// Запускает сессию поверх `conn`. Возвращает handle + `JoinHandle`,
 /// который завершится, когда сессия закончится (EOF, ошибка, shutdown).
 ///
@@ -421,19 +520,21 @@ pub fn spawn_peer(
         });
     }
 
-    // Reader: sync-цикл в spawn_blocking через SyncIoBridge.
+    // Reader: асинхронное чтение с отменой по shutdown. Раньше здесь был
+    // spawn_blocking + SyncIoBridge; при отмене блокирующий поток держал
+    // read-half и не закрывал сокет, поэтому удалённая сторона не видела
+    // EOF, а метаданные пира не очищались.
     {
         let peer_r = Arc::clone(&peer);
         let shutdown_r = shutdown.clone();
-        set.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut bridge = SyncIoBridge::new(read_half);
-                let mut dispatcher = dispatcher;
-                let _ = session_loop(peer_r.as_ref(), &mut bridge, dispatcher.as_mut(), max_frame);
-            })
-            .await;
-            shutdown_r.cancel();
-        });
+        set.spawn(reader_loop(
+            peer_r,
+            read_half,
+            dispatcher,
+            max_frame,
+            shutdown_r,
+            peer_hex.clone(),
+        ));
     }
 
     // Keepalive: шлём `KeepAlive` при простое.

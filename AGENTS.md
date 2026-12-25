@@ -1,7 +1,9 @@
 # AGENTS.md
 
-Rust-порт ядра Yggdrasil/Ironwood, совместимый по wire-протоколу с `yggdrasil-go` 0.5.15.
-Живой план и правила работы — в `TODO.md`, читать его первым.
+Rust-порт ядра Yggdrasil/Ironwood, совместимый по wire-протоколу с `yggdrasil-go`
+`0.5.16` (коммит `acedffb`), `Arceliar/ironwood` `92de31e0` и wire-протоколом 0.5;
+учтены применимые исправления `ygg-rs` до `0325a5f` (`v0.3.3`).
+Живые планы и правила работы — в `TODO.md` и `ROADMAP.md`, читать их первыми.
 
 ## Команды
 
@@ -33,8 +35,21 @@ Rust-порт ядра Yggdrasil/Ironwood, совместимый по wire-пр
 - `src/quic/` — QUIC поверх packet API без TUN (порт yggquic): IPv6-адрес из ключа,
   порт 4433, CN = hex(pubkey), ключ пира сверяется с ключом источника пакетов.
 - `src/address.rs` — `addr_for_key`; `src/config/` — TOML/JSON и ключи;
-  `src/cli.rs` — общий clap и константы совместимости (yggdrasil-go 0.5.15/2c7f050,
-  ironwood 0712ecc, wire 0.5) — обновлять при синхронизации с upstream.
+  `src/cli.rs` — общий clap и константы совместимости (`yggdrasil-go` 0.5.16/`acedffb`,
+  `ironwood` `92de31e0`, baseline `ygg-rs` 0.3.3/`0325a5f`, wire 0.5) — обновлять при
+  синхронизации с upstream.
+- Приватность `node_info`: URI с непустым `password=` никогда не публикуются в
+  `uu.autopeering`/`uu.peers` (пустой `password=` паролем не считается); исходные
+  значения в конфиге сохраняются. `uu.peers` публикует транспортный URI подключения
+  (`uri` отсутствует у входящих соединений и у пиров с паролем).
+- `allowed_public_keys` (корень TOML/JSON и `YggdrasilConfig`) фильтрует только
+  входящие обычные TCP/WS-listener'ы, не multicast; malformed hex, длина не 32 байта
+  и weak/low-order ключ — фатальная ошибка. Опции внутри `[node_info]` не действуют
+  как глобальные и логируются предупреждением.
+- Синхронизация: `yggdrasil-go` `c26760b..acedffb` (0.5.15→0.5.16),
+  `Arceliar/ironwood` `92de31e0` (PR #54–#58) и применимые коммиты `ygg-rs` до
+  `0325a5f` (`v0.3.3`); подробности и неприменимые Go-специфичные пункты — в
+  `README.md` и `ROADMAP.md`.
 
 ## Критичные ограничения
 
@@ -65,5 +80,5 @@ Rust-порт ядра Yggdrasil/Ironwood, совместимый по wire-пр
   (комментарий в `lib.rs` обещает `debug` — верьте коду).
 - Cross-сборка: `.cargo/config.toml` задаёт линкер `mipsel-linux-muslsf-gcc`
   для `mipsel-unknown-linux-musl`.
-- CI, README, rustfmt.toml и workspace нет; `TODO.md` — единственный план,
+- CI, rustfmt.toml и workspace нет; планы — `TODO.md` и `ROADMAP.md`,
   `target/doc` — сгенерированная документация.
