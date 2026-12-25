@@ -83,3 +83,10 @@ path = "fuzz_targets/encrypted_session.rs"
 test = false
 doc = false
 bench = false
+
+# `quinn` refers to `rustls/rustls` `main`, where `rustls-ring` no longer
+# exists. Patches in path dependencies are ignored, so the fuzz crate (with
+# its own manifest/lockfile) must repeat the mirror pin from the root.
+[patch."https://github.com/rustls/rustls"]
+rustls = { git = "https://github.com/iadev09/rustls", rev = "105b4f8fdcc0fee06e2eeea04672bc9367f347d5" }
+rustls-ring = { git = "https://github.com/iadev09/rustls", rev = "105b4f8fdcc0fee06e2eeea04672bc9367f347d5" }
